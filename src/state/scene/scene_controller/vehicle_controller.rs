@@ -117,6 +117,13 @@ const SLIDE_FULL_ANGLE: f32 = 30.0;
 
 // m/s sideways - slower, a big angle is just maneuvering, twice as fast it counts fully
 const SLIDE_MIN_SPEED: f32 = 1.0;
+// s the tires stay quiet after the run starts or the vehicle is placed: it drops onto its wheels and settles (a parked one squealed on its hand brake)
+const SETTLE_QUIET: f32 = 1.5;
+
+fn settle_quiet() -> f32
+{
+    SETTLE_QUIET
+}
 
 // tire width as a share of the radius, for wheels the auto setup has not measured yet
 const UNMEASURED_TIRE_WIDTH: f32 = 0.6;
@@ -1073,6 +1080,8 @@ pub struct VehicleController
     tire_mark_pieces: TireMarks,
     #[serde(skip, default)]
     previous_ground: Vec<Option<Vector3<f32>>>, // per wheel, for its speed over the ground
+    #[serde(skip, default = "settle_quiet")]
+    quiet: f32, // s left without tire squeal (SETTLE_QUIET)
 
     #[serde(skip, default)]
     pending: Option<PendingFrame>,
@@ -1189,6 +1198,7 @@ impl VehicleController
 
             tire_mark_pieces: TireMarks::default(),
             previous_ground: vec![],
+            quiet: SETTLE_QUIET,
 
             pending: None,
 
@@ -2935,6 +2945,7 @@ impl SceneController for VehicleController
         if !old.runs_game_logic() && new.runs_game_logic()
         {
             self.hitch_dirty = true;
+            self.quiet = SETTLE_QUIET;
         }
     }
 
@@ -3182,7 +3193,9 @@ impl SceneController for VehicleController
         let skid = slides.iter().copied().fold(0.0, f32::max);
         let locked = grounded * if input.handbrake && speed.abs() > 1.0 { (speed.abs() / 10.0).min(1.0) } else if brake > 0.8 && speed.abs() > 8.0 { 0.4 } else { 0.0 };
 
-        self.update_sound(&node, skid.max(locked).max(wheelspin * grounded), speed, dt);
+        self.quiet = (self.quiet - dt).max(0.0);
+        let squeal = if self.quiet > 0.0 { 0.0 } else { skid.max(locked).max(wheelspin * grounded) };
+        self.update_sound(&node, squeal, speed, dt);
 
         // ********** tire marks **********
         self.update_tire_marks(scene, &wheel_visuals, &slides, &input, speed, brake, wheelspin);
@@ -3708,6 +3721,7 @@ impl VehicleController
         let pose = scene.physics.free_vehicle_pose(node_id, pose);
         scene.physics.place_vehicle(node_id, pose);
         self.reset_drive_state();
+        self.quiet = SETTLE_QUIET;
 
         // teleported: the chase camera starts behind it again, not turned like before
         if self.has_camera() && let Some(node) = self.node.as_ref().cloned()

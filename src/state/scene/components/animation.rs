@@ -1347,6 +1347,7 @@ impl Component for Animation
                             scale: target_item.scale,
                         },
                         weight: self.weight,
+                        frame: None,
                     }
                 );
             }

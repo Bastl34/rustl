@@ -289,7 +289,10 @@ pub struct JointLayeredTransformData
     pub layer_type: AnimationLayerType,
     pub transformation: JointTransformationData,
 
-    pub weight: f32
+    pub weight: f32,
+
+    #[serde(default)]
+    pub frame: Option<u64>, // written anew every frame (ik): only counts in this frame - none: stays until the clips replace it
 }
 
 #[derive(Serialize, Deserialize)]
@@ -479,6 +482,13 @@ impl Joint
         joint_data.local_trans_mat
     }
 
+    // takes off the layers that were written for an earlier frame only (ik) and not renewed
+    pub fn drop_stale_layers(&mut self, frame: u64)
+    {
+        if !self.get_data().animation_transforms.iter().any(|layer| layer.frame.is_some_and(|f| f != frame)) { return; }
+        self.get_data_mut().get_mut().animation_transforms.retain(|layer| !layer.frame.is_some_and(|f| f != frame));
+    }
+
     pub fn get_changed_local_transform(&self, node: NodeItem) -> Option<JointTransformationData>
     {
         let node = node.read().unwrap();
@@ -569,8 +579,10 @@ impl Component for Joint
         None
     }
 
-    fn update(&mut self, node: NodeItem, _io: &mut InputOutput, _physics: &crate::state::scene::physics::physics_world::PhysicsWorld, _time: u128, _frame_scale: f32, _frame: u64)
+    fn update(&mut self, node: NodeItem, _io: &mut InputOutput, _physics: &crate::state::scene::physics::physics_world::PhysicsWorld, _time: u128, _frame_scale: f32, frame: u64)
     {
+        self.drop_stale_layers(frame);
+
         let local_trans = self.get_changed_local_transform(node.clone());
 
         if let Some(local_trans) = local_trans

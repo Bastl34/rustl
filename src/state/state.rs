@@ -632,6 +632,7 @@ impl State
         components.push(("Sound".to_string(), crate::state::scene::components::sound::Sound::instantiable(), |name| { Arc::new(RwLock::new(Box::new(crate::state::scene::components::sound::Sound::new_empty(name)))) }));
         components.push(("Delay".to_string(), crate::state::scene::components::delay::Delay::instantiable(), |name| { Arc::new(RwLock::new(Box::new(crate::state::scene::components::delay::Delay::new_empty(name)))) }));
         components.push(("Look At".to_string(), crate::state::scene::components::look_at::LookAt::instantiable(), |name| { Arc::new(RwLock::new(Box::new(crate::state::scene::components::look_at::LookAt::new_empty(name)))) }));
+        components.push(("Two Bone IK".to_string(), crate::state::scene::components::two_bone_ik::TwoBoneIk::instantiable(), |name| { Arc::new(RwLock::new(Box::new(crate::state::scene::components::two_bone_ik::TwoBoneIk::new_empty(name)))) }));
         components.push(("Particle Emitter".to_string(), crate::state::scene::components::particle_emitter::ParticleEmitter::instantiable(), |name| { Arc::new(RwLock::new(Box::new(crate::state::scene::components::particle_emitter::ParticleEmitter::new_empty(name)))) }));
 
         let mut cam_controller: Vec<(String, fn() -> CameraControllerBox)> = vec![];

@@ -88,6 +88,7 @@ pub mod state
             pub mod morph_target_animation;
             pub mod animation_blending;
             pub mod look_at;
+            pub mod two_bone_ik;
             pub mod sound;
             pub mod delay;
             pub mod particle_emitter;

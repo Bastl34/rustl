@@ -4102,6 +4102,13 @@ impl PhysicsWorld
         Pose::from_parts(before.translation.lerp(after.translation, alpha), before.rotation.slerp(after.rotation, alpha))
     }
 
+    // where a vehicle body is drawn: between its last two steps - a kinematic one where it was sent (an app / the network moves it with the frames,
+    // drawn behind that by a step it trailed what it goes with, e.g. a cart in front of the character pushing it)
+    fn vehicle_shown_pose(previous: &Pose, body: &RigidBody, alpha: f32) -> Pose
+    {
+        if body.is_kinematic() { *body.next_position() } else { Self::interpolate(previous, body.position(), alpha) }
+    }
+
     // between the last two steps, like the vehicles - unless something moved the body since
     fn step_interpolated(step_pose: &Option<(Pose, Pose)>, current: Pose, alpha: f32) -> Pose
     {
@@ -4132,7 +4139,7 @@ impl PhysicsWorld
                 continue;
             }
 
-            let pose = Self::interpolate(&vehicle.previous, &current, alpha);
+            let pose = Self::vehicle_shown_pose(&vehicle.previous, body, alpha);
 
             let anchor = Anchor::Node { node };
             anchor.ensure_transformation();
@@ -4304,7 +4311,7 @@ impl PhysicsWorld
             let Some(body) = self.bodies.get(vehicle.body) else { continue; };
             let state = if body.is_sleeping() { PhysicsDebugState::Sleeping } else { PhysicsDebugState::Dynamic };
 
-            let pose = if self.running { Self::interpolate(&vehicle.previous, body.position(), alpha) } else { *body.position() };
+            let pose = if self.running { Self::vehicle_shown_pose(&vehicle.previous, body, alpha) } else { *body.position() };
 
             if let Some(collider) = self.colliders.get(vehicle.collider)
             {
@@ -4429,7 +4436,7 @@ impl PhysicsWorld
         let parent = collider.parent()?;
         let vehicle = self.vehicles.values().find(|vehicle| vehicle.body == parent)?;
         let body = self.bodies.get(parent)?;
-        let pose = Self::interpolate(&vehicle.previous, body.position(), self.interpolation_alpha()) * *collider.position_wrt_parent()?;
+        let pose = Self::vehicle_shown_pose(&vehicle.previous, body, self.interpolation_alpha()) * *collider.position_wrt_parent()?;
         Some(Self::pose_matrix(&pose))
     }
 
