@@ -96,7 +96,8 @@ pub struct SceneUniform
     pub fog_start: f32, // linear fog when fog_end > fog_start
     pub fog_color: [f32; 4],
     pub fog_end: f32,
-    pub _padding: [f32; 3], // the wgsl struct size is a multiple of 16 bytes (vec4 alignment)
+    pub toon: f32, // 0 = phong, 1 = soft toon lighting (scene data)
+    pub _padding: [f32; 2], // the wgsl struct size is a multiple of 16 bytes (vec4 alignment)
 }
 
 // the fog part of the scene uniform
@@ -138,7 +139,8 @@ impl SceneUniform
             fog_start: fog.start,
             fog_color: [fog.color.x, fog.color.y, fog.color.z, 1.0],
             fog_end: fog.end,
-            _padding: [0.0; 3],
+            toon: scene_data.toon.unwrap_or(0.0),
+            _padding: [0.0; 2],
         }
     }
 }
@@ -156,6 +158,9 @@ pub enum RenderPipelineType
     ColorNoWriteNoCompare,
     ColorAdditive,
     ColorAdditiveNoCompare,
+
+    // the outline hull of materials with an outline
+    Outline,
 
     // hzb,
     DepthExport,
@@ -566,6 +571,7 @@ impl Scene
             self.render_pipelines.push(Pipeline::new_std(wgpu, "color pipe no compare no write", &self.color_shader, &bind_group_layouts, scene.get_data().max_lights, true, false, false, self.reverse_z, true, self.samples, polygon_mode));
             self.render_pipelines.push(Pipeline::new_std_additive(wgpu, "color pipe additive", &self.color_shader, &bind_group_layouts, scene.get_data().max_lights, true, self.reverse_z, self.samples, polygon_mode));
             self.render_pipelines.push(Pipeline::new_std_additive(wgpu, "color pipe additive no compare", &self.color_shader, &bind_group_layouts, scene.get_data().max_lights, false, self.reverse_z, self.samples, polygon_mode));
+            self.render_pipelines.push(Pipeline::new_outline(wgpu, "outline pipe", &self.color_shader, &bind_group_layouts, scene.get_data().max_lights, self.reverse_z, self.samples));
         }
         else
         {
@@ -576,6 +582,7 @@ impl Scene
             self.render_pipelines.get_mut(RenderPipelineType::ColorNoWriteNoCompare as usize).unwrap().re_create_std(wgpu, &bind_group_layouts, true, false, false, self.reverse_z, true, self.samples, polygon_mode);
             self.render_pipelines.get_mut(RenderPipelineType::ColorAdditive as usize).unwrap().re_create_std(wgpu, &bind_group_layouts, true, true, false, self.reverse_z, true, self.samples, polygon_mode);
             self.render_pipelines.get_mut(RenderPipelineType::ColorAdditiveNoCompare as usize).unwrap().re_create_std(wgpu, &bind_group_layouts, true, false, false, self.reverse_z, true, self.samples, polygon_mode);
+            self.render_pipelines.get_mut(RenderPipelineType::Outline as usize).unwrap().re_create_std(wgpu, &bind_group_layouts, true, true, true, self.reverse_z, true, self.samples, wgpu::PolygonMode::Fill);
         }
 
         // ********** depth export pass (for occlusion culling - hzb) **********
@@ -3262,6 +3269,9 @@ impl Scene
 
             let material_allow_xray = material_component.map(|m| m.get_data().allow_xray).unwrap_or(true);
             let material_additive = material_component.map(|m| m.get_data().blend_mode == BlendMode::Additive).unwrap_or(false);
+            // the outline hull after the mesh (color pass, depth tested + written objects)
+            let outline = matches!(phase, DrawPhase::Color { .. }) && !self.xray_mode && !material_additive && node.settings.depth_test && node.settings.depth_write
+                && material_component.is_some_and(|m| m.get_data().outline > 0.0);
 
             // the mesh index maps to the draw slot of the (node, mesh) pair - it has to count
             // all meshes of the node (including skipped ones) to stay aligned with the slot table
@@ -3415,6 +3425,13 @@ impl Scene
                                         pass.draw_indexed_indirect(args_buffer, slot * DRAW_INDEXED_ARGS_SIZE);
 
                                         draw_calls += 1;
+
+                                        if outline
+                                        {
+                                            pass.set_pipeline(self.render_pipelines[RenderPipelineType::Outline as usize].get());
+                                            pass.draw_indexed_indirect(args_buffer, slot * DRAW_INDEXED_ARGS_SIZE);
+                                            draw_calls += 1;
+                                        }
                                     }
                                 }
                             },
@@ -3423,6 +3440,13 @@ impl Scene
                                 pass.draw_indexed(0..vertex_buffer.get_index_count(), 0, 0..instance_buffer.get_count() as _);
 
                                 draw_calls += 1;
+
+                                if outline
+                                {
+                                    pass.set_pipeline(self.render_pipelines[RenderPipelineType::Outline as usize].get());
+                                    pass.draw_indexed(0..vertex_buffer.get_index_count(), 0, 0..instance_buffer.get_count() as _);
+                                    draw_calls += 1;
+                                }
                             }
                         }
                     }

@@ -16,6 +16,7 @@ pub struct Pipeline
     pipeline: Option<wgpu::RenderPipeline>,
     constants: Vec<(String, f64)>, // override values (std + shadow pipelines)
     fs_entry: &'static str, // fragment entry point (std + shadow pipelines)
+    outline: bool, // the outline hull: vs_outline / fs_outline, front faces culled
 }
 
 crate::render_item_send_sync!(Pipeline);
@@ -40,6 +41,7 @@ impl Pipeline
             pipeline: None,
             constants,
             fs_entry,
+            outline: false,
         };
 
         pipe.create_std(wgpu, bind_group_layouts, true, depth_compare, depth_write, reverse_z, true, samples, polygon_mode);
@@ -60,6 +62,7 @@ impl Pipeline
             pipeline: None,
             constants,
             fs_entry: "fs_material",
+            outline: false,
         };
 
         pipe.create_shadow(wgpu, bind_group_layouts, true);
@@ -93,9 +96,38 @@ impl Pipeline
             pipeline: None,
             constants: vec![],
             fs_entry: "fs_main",
+            outline: false,
         };
 
         pipe.create_std(wgpu, bind_group_layouts, depth_stencil, depth_compare, depth_write, reverse_z, fragment_attachment, samples, polygon_mode);
+
+        pipe
+    }
+
+    // the outline hull (material outline): depth tested and written, front faces culled
+    pub fn new_outline(wgpu: &mut WGpu, name: &str, shader_source: &String, bind_group_layouts: &[&BindGroupLayout], max_lights: u32, reverse_z: bool, samples: u32) -> Pipeline
+    {
+        let prepared_shader = Self::prepare_shader(shader_source, max_lights);
+        let shader = wgpu.device().create_shader_module(wgpu::ShaderModuleDescriptor
+        {
+            label: Some(name),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(&prepared_shader)).into(),
+        });
+
+        let mut pipe = Self
+        {
+            name: name.to_string(),
+            fragment_attachment: true,
+            additive: false,
+
+            shader,
+            pipeline: None,
+            constants: vec![],
+            fs_entry: "fs_outline",
+            outline: true,
+        };
+
+        pipe.create_std(wgpu, bind_group_layouts, true, true, true, reverse_z, true, samples, wgpu::PolygonMode::Fill);
 
         pipe
     }
@@ -119,6 +151,7 @@ impl Pipeline
             pipeline: None,
             constants: vec![],
             fs_entry: "fs_main",
+            outline: false,
         };
 
         pipe.create_std(wgpu, bind_group_layouts, true, depth_compare, false, reverse_z, true, samples, polygon_mode);
@@ -152,6 +185,7 @@ impl Pipeline
             pipeline: None,
             constants: vec![],
             fs_entry: "fs_main",
+            outline: false,
         };
 
         pipe.create_shadow(wgpu, bind_group_layouts, alpha_test);
@@ -197,7 +231,7 @@ impl Pipeline
             vertex: wgpu::VertexState
             {
                 module: &self.shader,
-                entry_point: Some("vs_main"),
+                entry_point: Some(if self.outline { "vs_outline" } else { "vs_main" }),
                 buffers:
                 &[
                     Some(Vertex::desc()),
@@ -276,6 +310,7 @@ impl Pipeline
             pipeline: None,
             constants: vec![],
             fs_entry: "fs_main",
+            outline: false,
         };
 
         pipe.create_depth_export(wgpu, bind_group_layouts);
@@ -386,7 +421,7 @@ impl Pipeline
             vertex: wgpu::VertexState
             {
                 module: &self.shader,
-                entry_point: Some("vs_main"),
+                entry_point: Some(if self.outline { "vs_outline" } else { "vs_main" }),
                 buffers:
                 &[
                     Some(Vertex::desc()),
@@ -401,7 +436,7 @@ impl Pipeline
                 strip_index_format: None,
                 front_face: wgpu::FrontFace::Ccw,
                 //cull_mode: Some(wgpu::Face::Back), // backface culling
-                cull_mode: None,
+                cull_mode: if self.outline { Some(wgpu::Face::Front) } else { None },
                 polygon_mode,
                 // Requires Features::DEPTH_CLIP_CONTROL
                 unclipped_depth: false,
@@ -521,6 +556,7 @@ impl Pipeline
             pipeline: None,
             constants: vec![],
             fs_entry: "fs_main",
+            outline: false,
         };
 
         pipe.create_fullscreen(wgpu, bind_group_layouts, target_format, fs_entry, reverse_z);

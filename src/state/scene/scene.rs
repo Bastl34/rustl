@@ -51,6 +51,8 @@ pub struct SceneData
     pub gamma: Option<f32>,
     pub exposure: Option<f32>,
     pub ibl_diffuse_intensity: Option<f32>,
+    #[serde(default)]
+    pub toon: Option<f32>, // soft toon lighting 0..1 (none = phong)
 }
 
 // a scene of a project exists right away, its content only once it is loaded (see State::load_scene)
@@ -264,6 +266,7 @@ impl Scene
                 gamma: None,
                 exposure: None,
                 ibl_diffuse_intensity: None,
+                toon: None,
             }),
 
             nodes: vec![],
@@ -1992,6 +1995,17 @@ impl Scene
                 {
                     data.exposure = Some(exposure);
                 }
+            }
+        });
+
+        let mut toon = self.get_data().toon.unwrap_or(0.0);
+        ui.horizontal(|ui|
+        {
+            ui.label("Toon:");
+
+            if ui.add(egui::DragValue::new(&mut toon).range(0.0..=1.0).speed(0.01)).changed()
+            {
+                self.get_data_mut().get_mut().toon = if approx_zero(toon) { None } else { Some(toon) };
             }
         });
 

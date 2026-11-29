@@ -106,6 +106,12 @@ impl ApplicationHandler<CustomEvent> for AppState
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     window_attrs.inner_size = Some(winit::dpi::Size::Logical(LogicalSize::new(1920.0, 1080.0)));
+                    // RUSTL_WINDOW_BACKGROUND=1 (automated test runs): no focus on start, behind all other windows - no pop up, the mouse is not captured
+                    if std::env::var("RUSTL_WINDOW_BACKGROUND").is_ok_and(|v| v == "1")
+                    {
+                        window_attrs.active = false;
+                        window_attrs.window_level = winit::window::WindowLevel::AlwaysOnBottom;
+                    }
                     let window = Arc::new(event_loop.create_window(window_attrs).unwrap());
                     let app = pollster::block_on(WindowApp::new(window));
 

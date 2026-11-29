@@ -10,6 +10,11 @@ const LIGHT_TYPE_POINT: u32 = 1u;
 const LIGHT_TYPE_SPOT: u32 = 2u;
 const JOINTS_LIMIT: u32 = 4u;
 
+// outline: material width is in px of this screen height, full width up to OUTLINE_FULL_DISTANCE m, then thinner down to OUTLINE_MIN_SCALE
+const OUTLINE_REFERENCE_HEIGHT: f32 = 1080.0;
+const OUTLINE_FULL_DISTANCE: f32 = 8.0;
+const OUTLINE_MIN_SCALE: f32 = 0.3;
+
 // feature switches - set per material pipeline, switched off parts are compiled out
 override USE_LIGHTING: bool = true;
 override USE_SHADOWS: bool = true;
@@ -75,6 +80,7 @@ struct SceneUniform
     fog_start: f32,
     fog_color: vec4<f32>,
     fog_end: f32,
+    toon: f32, // 0 = phong, 1 = soft toon lighting
 };
 
 struct SkeletonUniform
@@ -242,6 +248,18 @@ fn rotation_to_quat(c0: vec3<f32>, c1: vec3<f32>, c2: vec3<f32>) -> vec4<f32>
 @vertex
 fn vs_main(model: VertexInput, instance: InstanceInput) -> VertexOutput
 {
+    return vertex_main(model, instance, false);
+}
+
+// the outline hull: the mesh pushed out along its (averaged) normals by the outline width in screen space, front faces culled
+@vertex
+fn vs_outline(model: VertexInput, instance: InstanceInput) -> VertexOutput
+{
+    return vertex_main(model, instance, true);
+}
+
+fn vertex_main(model: VertexInput, instance: InstanceInput, outline: bool) -> VertexOutput
+{
     let model_matrix = mat4x4<f32>
     (
         instance.model_matrix_0,
@@ -260,6 +278,11 @@ fn vs_main(model: VertexInput, instance: InstanceInput) -> VertexOutput
 
     var model_pos = vec4<f32>(model.position, 1.0);
     var model_normal = vec4<f32>(model.normal, 0.0);
+    // the outline pushes along the normals averaged over the vertices at one place (uv2 / uv3 with w = 2, see MeshResourceData.outline_normals)
+    if (outline && model.tex_coords_2_3.w > 1.5)
+    {
+        model_normal = vec4<f32>(model.tex_coords_2_3.xyz, 0.0);
+    }
     var model_tangent = vec4<f32>(model.tangent, 0.0);
     var model_bitangent = vec4<f32>(model.bitangent, 0.0);
 
@@ -410,6 +433,13 @@ fn vs_main(model: VertexInput, instance: InstanceInput) -> VertexOutput
 
     var out: VertexOutput;
     out.clip_position = camera.view_proj * world_position;
+    if (outline)
+    {
+        let screen = vec2<f32>(f32(camera.viewport_width), f32(camera.viewport_height));
+        let clip_normal = (camera.view_proj * vec4<f32>(normalize(normal), 0.0)).xy;
+        let px = material.outline * screen.y / OUTLINE_REFERENCE_HEIGHT * clamp(OUTLINE_FULL_DISTANCE / max(out.clip_position.w, 0.001), OUTLINE_MIN_SCALE, 1.0);
+        out.clip_position = vec4<f32>(out.clip_position.xy + normalize(clip_normal + vec2<f32>(0.000001)) * px * 2.0 / screen * out.clip_position.w, out.clip_position.zw);
+    }
     out.tex_coords_0_1 = vec4<f32>(vertex.uv, vertex.uv1);
     out.tex_coords_2_3 = model.tex_coords_2_3;
 
@@ -504,6 +534,8 @@ struct MaterialUniform
     vertex_colors: u32,
 
     time: f32, // seconds - only written for materials with a material shader
+    outline: f32, // outline width in px at 1080 p (0 = none)
+    outline_color: u32, // rgba8
 
     custom_params: array<vec4<f32>, 8>, // values of the material shader (// @param)
 };
@@ -1163,6 +1195,33 @@ fn surface_input(in: VertexOutput) -> CustomSurfaceInput
     return CustomSurfaceInput(in.position, in.object_position, normalize(in.normal), in.tex_coords_0_1.xy, in.color, normalize(in.view_dir), in.object_origin);
 }
 
+// the outline hull: its color with the fog and tone mapping of the surfaces
+@fragment
+fn fs_outline(in: VertexOutput) -> @location(0) vec4<f32>
+{
+    var color = unpack4x8unorm(material.outline_color).rgb;
+    let linear_fog = scene.fog_end > scene.fog_start + 0.0001;
+    if (USE_FOG && (scene.fog_density > 0.0001 || linear_fog) && material.no_fog == 0u)
+    {
+        let fog_distance = length(in.view_dir);
+        var fog_factor = 1.0 - exp(-scene.fog_density * fog_distance);
+        if (linear_fog)
+        {
+            fog_factor = clamp((fog_distance - scene.fog_start) / (scene.fog_end - scene.fog_start), 0.0, 1.0);
+        }
+        color = mix(color, scene.fog_color.rgb, fog_factor);
+    }
+    if (scene.exposure > 0.0001)
+    {
+        color = vec3<f32>(1.0) - exp(-color * scene.exposure);
+    }
+    if (scene.gamma > 0.0001)
+    {
+        color = pow(color, vec3<f32>(1.0 / scene.gamma));
+    }
+    return vec4<f32>(color, 1.0);
+}
+
 // depth pre-pass of materials with a material shader (vs_main applies the vertex hook)
 @fragment
 fn fs_depth(in: VertexOutput) -> @location(0) vec4<f32>
@@ -1280,7 +1339,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32>
     // (blend mode 2) are excluded: the ssao texture holds the occlusion of the
     // opaque geometry behind them
     var ssao_factor = 1.0;
-    if (scene.ssao_strength > 0.0001 && material.unlit_shading == 0u && material.blend_mode < 2u)
+    // materials outside the depth pre-pass (alpha tested, discarding shaders) are not in the ssao input either: bit 31 of textures_used
+    if (scene.ssao_strength > 0.0001 && material.unlit_shading == 0u && material.blend_mode < 2u && (material.textures_used & (1u << 31u)) == 0u)
     {
         let ssao_value = textureLoad(t_ssao, vec2<i32>(in.clip_position.xy), 0).r;
         ssao_factor = 1.0 - (1.0 - ssao_value) * scene.ssao_strength;
@@ -1442,10 +1502,17 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32>
 
                 let half_dir = normalize(view_dir + direction_to_light);
 
-                let diffuse_strength = max(dot(normal, direction_to_light), 0.0);
+                let n_dot_l = dot(normal, direction_to_light);
+                var diffuse_strength = max(n_dot_l, 0.0);
+                // soft toon: a wide soft step at the terminator, the lit side nearly flat
+                if (scene.toon > 0.0)
+                {
+                    let ramp = smoothstep(-0.1, 0.35, n_dot_l);
+                    diffuse_strength = mix(diffuse_strength, ramp * 0.8 + diffuse_strength * 0.2, scene.toon);
+                }
                 let diffuse_color = (lights[i].color * object_color * diffuse_strength).rgb;
 
-                let specular_strength = pow(max(dot(normal, half_dir), 0.0), material.shininess);
+                let specular_strength = pow(max(dot(normal, half_dir), 0.0), material.shininess) * (1.0 - scene.toon * 0.5);
 
                 /*
                 let reflect_dir = reflect(-direction_to_light, normal);

@@ -76,7 +76,11 @@ pub struct MeshResourceData
     pub b_box: Aabb,
 
     #[serde(skip, default = "default_sphere")]
-    pub b_sphere: BoundingSphere
+    pub b_sphere: BoundingSphere,
+
+    // the vertex buffer carries normals averaged over vertices at the same place in uv2 / uv3 (outline hulls stay closed at hard edges)
+    #[serde(skip, default)]
+    pub outline_normals: bool,
 }
 
 impl MeshResourceData
@@ -185,7 +189,8 @@ impl Default for MeshResource
                 morph_target_tangents: vec![],
 
                 b_box: Aabb::new_invalid(),
-                b_sphere: BoundingSphere::new(Vec3::new(0.0, 0.0, 0.0), 0.0)
+                b_sphere: BoundingSphere::new(Vec3::new(0.0, 0.0, 0.0), 0.0),
+                outline_normals: false,
             }),
 
             render_item: None,
@@ -248,7 +253,8 @@ impl MeshResource
                 morph_target_tangents: vec![],
 
                 b_box: Aabb::new_invalid(),
-                b_sphere: BoundingSphere::new(Vec3::new(0.0, 0.0, 0.0), 0.0)
+                b_sphere: BoundingSphere::new(Vec3::new(0.0, 0.0, 0.0), 0.0),
+                outline_normals: false,
             }),
 
             render_item: None,

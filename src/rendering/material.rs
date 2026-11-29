@@ -122,7 +122,8 @@ pub struct MaterialUniform
     pub vertex_colors: u32,
 
     pub time: f32, // only written for materials with a material shader (write_time)
-    pub _padding: [u32; 2], // custom_params starts at a multiple of 16
+    pub outline: f32, // outline width in px at 1080p (0 = none)
+    pub outline_color: u32, // rgba8 of the outline
 
     pub custom_params: [[f32; 4]; MAX_CUSTOM_PARAMS / 4],
 }
@@ -231,12 +232,16 @@ impl MaterialUniform
             vertex_colors: material_data.vertex_colors as u32,
 
             time: 0.0,
-            _padding: [0, 0],
+            outline: material_data.outline,
+            outline_color: u32::from_le_bytes(material_data.outline_color.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8)),
 
             custom_params: bytemuck::cast(material_data.custom_params),
         }
     }
 }
+
+// textures_used bit: the material is not in the depth pre-pass (base.wgsl skips ssao)
+pub const NO_SSAO_BIT: u32 = 1 << 31;
 
 pub struct MaterialBuffer
 {
@@ -313,6 +318,8 @@ impl MaterialBuffer
         self.shader_transparent = material.get_data().shader_source_code.contains("// @transparent");
         self.shader_alpha_tested = material.get_data().shader_source_code.contains("discard") || (!material.get_data().shader_source_code.is_empty() && material.get_data().blend_mode == BlendMode::Mask);
         self.shader_uses_time = material.get_data().shader_source_code.contains("get_time");
+        // kept out of the depth pre-pass (scene.rs, same rule): no ssao either, its texture holds the occlusion of what lies behind
+        if material.is_alpha_tested() || self.shader_alpha_tested || material.get_data().no_depth_prepass { material_uniform.textures_used |= NO_SSAO_BIT; }
         self.written_params = None;
 
         if let Some(additional_textures) = additional_textures

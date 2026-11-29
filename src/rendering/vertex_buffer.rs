@@ -3,7 +3,7 @@
 use crate::{render_item_impl_default, state::{helper::render_item::RenderItem, resources::mesh_resource::MeshResourceData}};
 
 use super::wgpu::WGpu;
-use nalgebra::{Point2, Vector3};
+use nalgebra::{Point2, Point3, Vector3};
 use wgpu::util::DeviceExt;
 
 #[repr(C)]
@@ -80,6 +80,18 @@ impl RenderItem for VertexBuffer
     }
 }
 
+// the normals averaged over all vertices at the same place (1 mm grid) - the outline hull pushes along them
+fn smooth_normals(mesh_data: &MeshResourceData) -> Vec<Vector3<f32>>
+{
+    let key = |v: &Point3<f32>| ((v.x * 1000.0).round() as i64, (v.y * 1000.0).round() as i64, (v.z * 1000.0).round() as i64);
+    let mut sums: std::collections::HashMap<(i64, i64, i64), Vector3<f32>> = std::collections::HashMap::with_capacity(mesh_data.vertices.len());
+    for (v, n) in mesh_data.vertices.iter().zip(mesh_data.normals.iter())
+    {
+        *sums.entry(key(v)).or_insert(Vector3::zeros()) += n;
+    }
+    mesh_data.vertices.iter().zip(mesh_data.normals.iter()).map(|(v, n)| sums.get(&key(v)).and_then(|s| s.try_normalize(1e-6)).unwrap_or(*n)).collect()
+}
+
 impl VertexBuffer
 {
     pub fn new(wgpu: &mut WGpu, name: &str, mesh_data: &MeshResourceData) -> VertexBuffer
@@ -87,6 +99,8 @@ impl VertexBuffer
         let device = wgpu.device();
 
         let mut vertices = vec![];
+
+        let outline_normals = if mesh_data.outline_normals && mesh_data.uvs_2.is_empty() && mesh_data.uvs_3.is_empty() { Some(smooth_normals(mesh_data)) } else { None };
 
         for i in  0..mesh_data.vertices.len()
         {
@@ -177,11 +191,11 @@ impl VertexBuffer
                     uv_0.x, 1.0 - uv_0.y,
                     uv_1.x, 1.0 - uv_1.y
                 ],
-                tex_coords_2_3:
-                [
-                    uv_2.x, 1.0 - uv_2.y,
-                    uv_3.x, 1.0 - uv_3.y
-                ],
+                tex_coords_2_3: match &outline_normals
+                {
+                    Some(smooth) => [smooth[i].x, smooth[i].y, smooth[i].z, 2.0],
+                    None => [uv_2.x, 1.0 - uv_2.y, uv_3.x, 1.0 - uv_3.y],
+                },
 
                 normal: [n.x, n.y, n.z],
                 tangent: [tangent.x, tangent.y, tangent.z],

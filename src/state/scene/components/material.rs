@@ -300,6 +300,13 @@ pub struct MaterialData
     #[serde(default = "default_vertex_colors")]
     pub vertex_colors: bool, // multiply the base color with the mesh vertex colors (COLOR_0)
 
+    // an outline around the object (inverted hull drawn after it): width in px at 1080p, 0 = none - meshes with
+    // MeshResourceData.outline_normals push along their averaged normals (closed at hard edges)
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub outline: f32,
+    #[serde(default = "default_outline_color")]
+    pub outline_color: [f32; 4],
+
     // material shader: hooks for base.wgsl, stored with the material - the path is only used to reload it
     #[serde(default, skip_serializing_if = "String::is_empty")] pub shader_path: String,
     #[serde(default, skip_serializing_if = "String::is_empty")] pub shader_source_code: String,
@@ -308,6 +315,8 @@ pub struct MaterialData
 }
 
 fn is_zero_params(params: &[f32; MAX_CUSTOM_PARAMS]) -> bool { params.iter().all(|value| *value == 0.0) }
+fn is_zero(value: &f32) -> bool { *value == 0.0 }
+fn default_outline_color() -> [f32; 4] { [0.0, 0.0, 0.0, 1.0] }
 
 #[derive(Serialize, Deserialize)]
 pub struct Material
@@ -382,6 +391,9 @@ impl Material
             no_depth_prepass: false,
 
             vertex_colors: true,
+
+            outline: 0.0,
+            outline_color: default_outline_color(),
 
             shader_path: String::new(),
             shader_source_code: String::new(),
@@ -470,6 +482,8 @@ impl Material
 
         if default_material_data.reflection_only != new_mat_data.reflection_only { data.reflection_only = new_mat_data.reflection_only; }
         if default_material_data.backface_culling != new_mat_data.backface_culling { data.backface_culling = new_mat_data.backface_culling; }
+        if !helper::math::approx_equal(default_material_data.outline, new_mat_data.outline) { data.outline = new_mat_data.outline; }
+        if default_material_data.outline_color != new_mat_data.outline_color { data.outline_color = new_mat_data.outline_color; }
 
         if default_material_data.mapping_mode != new_mat_data.mapping_mode { data.mapping_mode = new_mat_data.mapping_mode; }
         if default_material_data.mapping_space != new_mat_data.mapping_space { data.mapping_space = new_mat_data.mapping_space; }
