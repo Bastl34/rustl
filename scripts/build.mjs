@@ -334,7 +334,8 @@ function prepareLock(dir)
     const lock = read(path.join(ROOT, "Cargo.lock"));
     const projectLock = read(target);
     const merged = projectLock === null ? lock : mergeLock(lock, projectLock);
-    if (merged !== null)
+    // only when it changed: build scripts that watch the lock would run again
+    if (merged !== null && merged !== projectLock)
     {
         fs.mkdirSync(path.dirname(target), { recursive: true });
         fs.writeFileSync(target, merged);
@@ -354,7 +355,9 @@ function lockBlocks(text)
         const value = (field) => lines.find(line => line.startsWith(`${field} = `)) ?? "";
         const key = [value("name"), value("version"), value("source")].join("|");
         const compat = [value("name"), semverCompat(value("version")), value("source")].join("|");
-        return { key, compat, block };
+        // name, version, source, checksum - without the dependencies: cargo writes them per lock ("chacha20 0.10.1" when there are two versions, more with the features of the project)
+        const crate = block.split("\ndependencies = [")[0];
+        return { key, compat, crate, block };
     });
     return { header: header.trimEnd(), blocks };
 }
@@ -372,8 +375,8 @@ function mergeLock(engine, project)
     const engineLock = lockBlocks(engine);
     const projectLock = lockBlocks(project);
 
-    const projectTexts = new Set(projectLock.blocks.map(entry => entry.block));
-    if (engineLock.blocks.every(entry => projectTexts.has(entry.block)))
+    const projectCrates = new Set(projectLock.blocks.map(entry => entry.crate));
+    if (engineLock.blocks.every(entry => projectCrates.has(entry.crate)))
     {
         return null;
     }

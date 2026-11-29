@@ -70,6 +70,8 @@ pub struct MainInterface
 
     // the cursor is hidden and grabbed - only while the window has the focus
     mouse_captured: bool,
+    // the grab holds the cursor in place (wayland, macos) - no centering
+    mouse_locked: bool,
 
     // the browser releases the pointer lock on Esc itself
     #[cfg(all(not(feature = "editor"), target_arch = "wasm32"))]
@@ -158,6 +160,7 @@ impl MainInterface
             mouse_released: cfg!(target_arch = "wasm32"),
 
             mouse_captured: false,
+            mouse_locked: false,
 
             #[cfg(all(not(feature = "editor"), target_arch = "wasm32"))]
             pointer_lock_seen: false,
@@ -971,12 +974,15 @@ impl MainInterface
                 }
                 else
                 {
-                    self.context.window.set_cursor_grab(CursorGrabMode::Confined)
-                    .or_else(|_e| self.context.window.set_cursor_grab(CursorGrabMode::Locked))
-                    .unwrap_or_else(|e|
+                    // locked first: wayland only lets the app set the position of a locked cursor - windows and x11 can only confine it (centered every frame)
+                    self.mouse_locked = self.context.window.set_cursor_grab(CursorGrabMode::Locked).is_ok();
+                    if !self.mouse_locked
                     {
-                        console_error!("Failed to grab position: {:?}", e);
-                    });
+                        self.context.window.set_cursor_grab(CursorGrabMode::Confined).unwrap_or_else(|e|
+                        {
+                            console_error!("Failed to grab position: {:?}", e);
+                        });
+                    }
                 }
             }
         }
@@ -1526,7 +1532,7 @@ impl MainInterface
     pub fn update_done(&mut self)
     {
         // center mouse (needed on windows) - the web has the pointer lock and can not set the position
-        if self.mouse_captured && !is_mac() && !cfg!(target_arch = "wasm32")
+        if self.mouse_captured && !self.mouse_locked && !is_mac() && !cfg!(target_arch = "wasm32")
         {
             let window_size = self.context.window.inner_size();
             let center = PhysicalPosition::new(window_size.width as f64 / 2.0, window_size.height as f64 / 2.0);
