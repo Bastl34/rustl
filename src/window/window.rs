@@ -106,6 +106,12 @@ impl ApplicationHandler<CustomEvent> for AppState
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     window_attrs.inner_size = Some(winit::dpi::Size::Logical(LogicalSize::new(1920.0, 1080.0)));
+                    // RUSTL_WINDOW_RECT=x,y,w,h (logical px): the window's inside - x, y its top left corner on the desktop (macOS: under the title bar), w, h its size - several instances side by side
+                    if let Some([x, y, w, h]) = std::env::var("RUSTL_WINDOW_RECT").ok().and_then(|v| <[f64; 4]>::try_from(v.split(',').filter_map(|p| p.trim().parse().ok()).collect::<Vec<f64>>()).ok())
+                    {
+                        window_attrs.position = Some(winit::dpi::Position::Logical(winit::dpi::LogicalPosition::new(x, y)));
+                        window_attrs.inner_size = Some(winit::dpi::Size::Logical(LogicalSize::new(w, h)));
+                    }
                     // RUSTL_WINDOW_BACKGROUND=1 (automated test runs): no focus on start, behind all other windows - no pop up, the mouse is not captured
                     if std::env::var("RUSTL_WINDOW_BACKGROUND").is_ok_and(|v| v == "1")
                     {
