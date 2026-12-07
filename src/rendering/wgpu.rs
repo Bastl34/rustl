@@ -435,6 +435,14 @@ impl WGpu
         self.queue.submit(command_buffers);
     }
 
+    // no frame to draw into (the window is hidden, the display off): what the update wrote to the gpu goes out anyway - queue writes wait in
+    // staging memory for the next submit, without one every frame's uploads stayed (gigabytes within a minute) - and what is done is freed
+    pub fn flush_without_frame(&mut self)
+    {
+        self.queue.submit(std::iter::empty());
+        let _ = self.device.poll(wgpu::PollType::Poll);
+    }
+
     pub fn end_render(&mut self, output: SurfaceTexture)
     {
         self.queue.present(output);

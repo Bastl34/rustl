@@ -49,6 +49,10 @@ use crate::gui::editor::editor::Editor;
 // the project of a build, packed by scripts/build.mjs
 const APP_PROJECT: &str = "project/app.project";
 
+// the time of an update while there is no frame to draw into (the window hidden, the display off)
+#[cfg(not(target_arch = "wasm32"))]
+const HIDDEN_FRAME: std::time::Duration = std::time::Duration::from_micros(16_667);
+
 pub struct MainInterface
 {
     pub context: Context,
@@ -62,6 +66,10 @@ pub struct MainInterface
 
     // the scenes render into it while a camera has post effects
     post_target: PostTarget,
+
+    // the end of the last update without a frame to draw into (the window hidden, the display off)
+    #[cfg(not(target_arch = "wasm32"))]
+    hidden_frame_at: Instant,
 
     gilrs: Option<Gilrs>,
 
@@ -166,6 +174,8 @@ impl MainInterface
             app_ui: false,
 
             post_target: PostTarget::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            hidden_frame_at: Instant::now(),
 
             gilrs,
 
@@ -831,6 +841,17 @@ impl MainInterface
             self.context.wgpu.end_render(output);
 
             crate::notify_observable!(&mut self.context, on_after_render);
+        }
+        else
+        {
+            // the update goes on (a network game too), its gpu writes go out without a frame
+            self.context.wgpu.flush_without_frame();
+            // nothing waits for the display's refresh then: else as many updates as the cpu manages
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                std::thread::sleep(HIDDEN_FRAME.saturating_sub(self.hidden_frame_at.elapsed()));
+                self.hidden_frame_at = Instant::now();
+            }
         }
 
 
