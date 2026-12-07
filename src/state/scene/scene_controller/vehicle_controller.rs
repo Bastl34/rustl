@@ -18,7 +18,7 @@ use crate::gui::helper::property_items::{combo, slider, vector_edit};
 use crate::state::scene::components::sound::Sound;
 use crate::state::resources::sound_source::SoundSourceItem;
 use crate::state::scene::components::sound::SoundType;
-use super::{scene_controller::{ControllerUiContext, SceneController}, vehicle::{engine::{EngineSettings, EngineState}, engine_sound::{VehicleSoundInput, VehicleSoundPlayer, VehicleSoundSettings}, tire_marks::{TireMarkInput, TireMarkSettings, TireMarks}}};
+use super::{scene_controller::{ControllerUiContext, SceneController}, vehicle::{articulation::{ArticulatedShape, VehicleArticulationSettings}, engine::{EngineSettings, EngineState}, engine_sound::{VehicleSoundInput, VehicleSoundPlayer, VehicleSoundSettings}, tire_marks::{TireMarkInput, TireMarkSettings, TireMarks}}};
 
 const EARTH_GRAVITY: f32 = 9.81;
 
@@ -38,6 +38,9 @@ const STEERING_NAME_REGEX: &str = r"(?i)(steering|lenkrad|handlebar|lenker)";
 
 // the coupling part of a trailer: the drawbar eye of a trailer, the kingpin of a semi trailer
 const HITCH_NAME_REGEX: &str = r"(?i)(hitch|coupling|kingpin|king pin|kupplung|zugöse|zugoese|königszapfen|koenigszapfen)";
+
+// a bend of a frame joint smaller than this keeps the collision body, rad
+const JOINT_SHAPE_STEP: f32 = 0.004;
 
 // without a coupling part the trailer couples at the middle of its front tip, this deep, m
 const HITCH_TIP_DEPTH: f32 = 0.03;
@@ -888,6 +891,7 @@ struct WheelCommand
     steering: f32, // rad
     grip: f32,
     side_grip: f32,
+    connection: Option<Vector3<f32>>, // a frame joint moves the spring mount, chassis space
 }
 
 // one wheel at the pose the node shows
@@ -1010,6 +1014,8 @@ pub struct VehicleController
     pub controls: VehicleControls,
     #[serde(default)]
     pub hitch: VehicleHitchSettings,
+    #[serde(default)]
+    pub articulation: VehicleArticulationSettings,
 
     #[serde(default, serialize_with = "serialize_node", deserialize_with = "deserialize_node")]
     pub node: OptionOrId<NodeItem>,
@@ -1070,6 +1076,16 @@ pub struct VehicleController
 
     #[serde(skip, default)]
     steering_runtime: Option<PivotRuntime>,
+    #[serde(skip, default)]
+    joint_runtime: [Option<PivotRuntime>; 2], // the front and the rear part of a frame joint
+    #[serde(skip, default)]
+    joint_points: [Vec<Vec<Vector3<f32>>>; 3], // chassis points of the front part, the rear part and the rest
+    #[serde(skip, default)]
+    joint_shape: ArticulatedShape,
+    #[serde(skip, default)]
+    joint_bend: f32, // rad, the whole bend, positive = left
+    #[serde(skip, default)]
+    shape_bend: f32, // the bend the collision body has
     #[serde(skip, default)]
     seat_runtime: Vec<Option<SeatRuntime>>,
 
@@ -1165,6 +1181,7 @@ impl VehicleController
             tire_marks: TireMarkSettings::default(),
             controls: VehicleControls::default(),
             hitch: VehicleHitchSettings::default(),
+            articulation: VehicleArticulationSettings::default(),
 
             node: OptionOrId::None,
             trailer: OptionOrId::None,
@@ -1192,6 +1209,11 @@ impl VehicleController
             chase_controller: None,
 
             steering_runtime: None,
+            joint_runtime: [None, None],
+            joint_points: Default::default(),
+            joint_shape: ArticulatedShape::default(),
+            joint_bend: 0.0,
+            shape_bend: 0.0,
             seat_runtime: vec![],
 
             sound_player: None,
@@ -1217,6 +1239,12 @@ impl VehicleController
 
         controller.apply_preset();
         controller
+    }
+
+    // the whole bend of the frame joint as shown, rad, positive = left - 0 without one
+    pub fn joint_angle(&self) -> f32
+    {
+        self.joint_bend
     }
 
     fn node_id(&self) -> Option<u32>
@@ -1582,6 +1610,23 @@ impl VehicleController
             }
         }
 
+        // ********** frame joint **********
+        self.joint_runtime = [None, None];
+        if self.articulation.enabled
+        {
+            let sides = [(&self.articulation.front_uuid, &self.articulation.front_node), (&self.articulation.rear_uuid, &self.articulation.rear_node)];
+            for (runtime, (uuid, name)) in self.joint_runtime.iter_mut().zip(sides)
+            {
+                if name.is_empty() && uuid.is_empty() { continue; }
+
+                *runtime = Self::find_part(&children, uuid, name, None).and_then(|part| Self::pivot_runtime(&part, &chassis_world, &self.articulation.pivot, Vector3::zeros()));
+                if runtime.is_none()
+                {
+                    console_warning!("vehicle: frame joint node '{}' not found below '{}'", name, self.node_name);
+                }
+            }
+        }
+
         self.setup_seats(scene, &node);
 
         // the chassis points are not saved - measured again from the rest pose
@@ -1769,6 +1814,25 @@ impl VehicleController
         no_collision.extend(Scene::list_all_child_nodes(&node.read().unwrap().nodes).iter().filter(|part| !part.read().unwrap().settings.collision).map(|part| part.read().unwrap().id));
         let colliding = Self::mesh_bounds(node, to_chassis, &no_collision);
         let meshes = if colliding.is_empty() { Self::mesh_bounds(node, to_chassis, &skip) } else { colliding };
+
+        self.joint_points = Default::default();
+        if self.articulation.enabled
+        {
+            let children = Scene::list_all_child_nodes(&node.read().unwrap().nodes);
+            let ids = |uuid: &str, name: &str| -> HashSet<u32>
+            {
+                if name.is_empty() && uuid.is_empty() { return HashSet::new(); }
+                Self::find_part(&children, uuid, name, None).map(|part| Self::subtree_ids(&part)).unwrap_or_default()
+            };
+            let front = ids(&self.articulation.front_uuid, &self.articulation.front_node);
+            let rear = ids(&self.articulation.rear_uuid, &self.articulation.rear_node);
+
+            for (id, (_, points)) in &meshes
+            {
+                let side = if front.contains(id) { 0 } else if rear.contains(id) { 1 } else { 2 };
+                self.joint_points[side].push(points.clone());
+            }
+        }
 
         self.chassis_parts = meshes.into_values().map(|(_, points)| points).collect();
         self.chassis_points = self.chassis_parts.concat();
@@ -2214,6 +2278,26 @@ impl VehicleController
             }
         };
 
+        // a frame joint: a hull around each part, bent with the steering
+        self.joint_shape = if self.articulation.enabled
+        {
+            let beveled = |points: &[Vector3<f32>]| -> Vec<Vector3<f32>> { points.iter().map(|p| bevel(*p)).collect() };
+            let side = |parts: &[Vec<Vector3<f32>>]| -> Vec<SharedShape> { hull(&beveled(&parts.concat())).into_iter().collect() };
+
+            ArticulatedShape
+            {
+                front: side(&self.joint_points[0]),
+                rear: side(&self.joint_points[1]),
+                fixed: self.joint_points[2].iter().filter_map(|points| SharedShape::convex_hull(&beveled(points).iter().map(to_vector).collect::<Vec<_>>())).collect(),
+            }
+        }
+        else
+        {
+            ArticulatedShape::default()
+        };
+        let shape = self.joint_shape.bent(&self.articulation, &frame.up, 0.0).unwrap_or(shape);
+        self.shape_bend = 0.0;
+
         let mass = self.chassis.mass.max(1.0);
 
         if self.chassis.center_of_mass_auto && self.vehicle_type.is_trailer()
@@ -2482,6 +2566,11 @@ impl VehicleController
         {
             runtime.reset();
         }
+
+        for runtime in self.joint_runtime.iter().flatten()
+        {
+            runtime.reset();
+        }
     }
 
     // Each wheel at the given chassis pose. The ray ran at the pose before the last step, so its hit is taken as a ground plane under the shown pose.
@@ -2533,6 +2622,8 @@ impl VehicleController
         }
 
         self.steering_runtime = None;
+        self.joint_runtime = [None, None];
+        self.joint_points = Default::default();
         self.seat_runtime.clear();
         self.chassis_points.clear();
         self.chassis_parts.clear();
@@ -2927,6 +3018,8 @@ impl SceneController for VehicleController
             self.lean_goal = 0.0;
             self.upside_down_time = 0.0;
             self.pending = None;
+            self.joint_bend = 0.0;
+            self.physics_dirty |= self.articulation.enabled; // the straight body and spring mounts again
 
             // the editor shows the scene as it was built
             self.tire_mark_pieces.clear(scene);
@@ -3142,6 +3235,8 @@ impl SceneController for VehicleController
             let visual = wheel_visuals.get(index).copied().unwrap_or(WheelVisual { contact: false, suspension_length: self.suspension.rest_length, spin: 0.0, steering: 0.0, ground: None, fixed_ground: true });
 
             let compression = if visual.contact { self.suspension.rest_length - self.sag - visual.suspension_length } else { -self.sag };
+            // a frame joint carries the wheel around with its part
+            let carried = if self.articulation.enabled { self.articulation.turned(&wheel.center, &frame.up, visual.steering) - wheel.center } else { Vector3::zeros() };
 
             let spin_rotation = Rotation3::from_axis_angle(&Unit::new_normalize(frame.right()), -visual.spin);
 
@@ -3156,7 +3251,7 @@ impl SceneController for VehicleController
                 None =>
                 {
                     let steer_rotation = Rotation3::from_axis_angle(&Unit::new_normalize(frame.up), visual.steering);
-                    runtime.apply(frame.up * compression, &(steer_rotation * spin_rotation));
+                    runtime.apply(carried + frame.up * compression, &(steer_rotation * spin_rotation));
                 }
             }
 
@@ -3175,6 +3270,18 @@ impl SceneController for VehicleController
                 SteeringAxis::Fork => Self::fork_angle(steer_angle, runtime.axis.dot(&frame.up).abs().max(0.3)),
             };
             runtime.apply(Vector3::zeros(), &Rotation3::from_axis_angle(&Unit::new_normalize(runtime.axis), angle));
+        }
+
+        if self.articulation.enabled
+        {
+            let (front, rear) = self.articulation.turns(steer_angle);
+            for (runtime, turn) in self.joint_runtime.iter().zip([front, rear])
+            {
+                if let Some(runtime) = runtime.as_ref()
+                {
+                    runtime.apply(Vector3::zeros(), &Rotation3::from_axis_angle(&Unit::new_normalize(frame.up), turn));
+                }
+            }
         }
 
         self.start_sit_animations();
@@ -3430,6 +3537,20 @@ impl VehicleController
 
         self.wheelspin = if spin_target > self.wheelspin { spin_target } else { spin_target.max(self.wheelspin * (-self.drift.grip_recovery * dt).exp()) };
 
+        // ********** frame joint **********
+        // the bend follows the steering at the joint's rate, the wheels turn and move with their part
+        let joint = if self.articulation.enabled
+        {
+            let most = self.articulation.rate.max(1.0).to_radians() * dt;
+            self.joint_bend += (wheel_angle - self.joint_bend).clamp(-most, most);
+            Some(self.articulation.turns(self.joint_bend))
+        }
+        else
+        {
+            None
+        };
+        let mount = frame.up * (self.suspension.rest_length - self.sag + self.suspension.ray_headroom);
+
         // ********** wheels **********
 
         let mut commands = vec![];
@@ -3508,9 +3629,17 @@ impl VehicleController
                 side_grip *= 1.0 + (self.tracks.turn_side_grip - 1.0) * self.steer.abs();
             }
 
-            let steering = if wheel.steer > 0.0 { (wheel_angle * wheel.steer + counter_steer).clamp(-max_angle, max_angle) } else { wheel_angle * wheel.steer };
+            let (steering, connection) = match joint
+            {
+                Some((front, rear)) =>
+                {
+                    let turn = if self.articulation.ahead(&wheel.center, &frame.forward) { front } else { rear };
+                    (turn, Some(self.articulation.turned(&(wheel.center + mount), &frame.up, turn)))
+                }
+                None => (if wheel.steer > 0.0 { (wheel_angle * wheel.steer + counter_steer).clamp(-max_angle, max_angle) } else { wheel_angle * wheel.steer }, None),
+            };
 
-            commands.push(WheelCommand { engine_force, brake: brake_force * fixed_dt, steering, grip, side_grip });
+            commands.push(WheelCommand { engine_force, brake: brake_force * fixed_dt, steering, grip, side_grip, connection });
             telemetry_wheels.push(VehicleWheelTelemetry { contact, compression: 0.0, grip: surface, engine_force, brake: brake_force });
         }
 
@@ -3599,6 +3728,7 @@ impl VehicleController
                     wheel.steering = command.steering;
                     wheel.friction_slip = command.grip;
                     wheel.side_friction_stiffness = command.side_grip;
+                    if let Some(point) = command.connection { wheel.chassis_connection_point_cs = Vector::new(point.x, point.y, point.z); }
 
                     // live tuning, no rebuild needed
                     wheel.suspension_stiffness = tuning.suspension_stiffness * load;
@@ -3609,7 +3739,8 @@ impl VehicleController
                 }
 
                 // a trailer is woken by its tow vehicle through the hitch - its parking brake must not keep it awake
-                let active = !trailer && (throttle > 0.0 || brake > 0.0 || !approx_zero(self.steer) || input.handbrake || recover);
+                let bending = joint.is_some() && (self.joint_bend - self.shape_bend).abs() > JOINT_SHAPE_STEP;
+                let active = !trailer && (throttle > 0.0 || brake > 0.0 || !approx_zero(self.steer) || input.handbrake || recover || bending);
 
                 body.reset_forces(false);
                 body.reset_torques(false);
@@ -3628,12 +3759,23 @@ impl VehicleController
             }
         }
 
+        if self.articulation.enabled && (self.joint_bend - self.shape_bend).abs() > JOINT_SHAPE_STEP
+        {
+            if let Some(shape) = self.joint_shape.bent(&self.articulation, &frame.up, self.joint_bend)
+            {
+                physics.set_vehicle_shape(node_id, shape);
+                self.shape_bend = self.joint_bend;
+            }
+        }
+
         if recover
         {
             self.recover_vehicle(physics, node_id, &rotation, &frame);
         }
 
-        Some(DriveState { speed, lateral_left, steer_angle: wheel_angle, brake, wheelspin: self.wheelspin, lean, lean_target, telemetry_wheels })
+        let steer_angle = if self.articulation.enabled { self.joint_bend } else { wheel_angle };
+
+        Some(DriveState { speed, lateral_left, steer_angle, brake, wheelspin: self.wheelspin, lean, lean_target, telemetry_wheels })
     }
 
     // The body touches a wall: the roll and pitch it got from the hit are taken away, the heading turns along the wall, nothing goes into it.
@@ -4044,6 +4186,31 @@ impl VehicleController
                 {
                     slider(ui, "Ratio", "steering wheel turn per wheel turn", &mut self.steering.ratio, 1.0..=30.0, 1);
                 }
+            });
+        }
+
+        // ********** frame joint **********
+        if !trailer
+        {
+            egui::CollapsingHeader::new("Frame Joint").id_salt("vehicle_articulation").show(ui, |ui|
+            {
+                runtime_dirty |= ui.checkbox(&mut self.articulation.enabled, "Enabled").on_hover_text("bends in the middle instead of turning the wheels (forestry machines, loaders) - the steering's max angle is the whole bend").changed();
+                runtime_dirty |= vector_edit(ui, "Pivot", "the joint, chassis space, m", &mut self.articulation.pivot);
+
+                ui.horizontal(|ui|
+                {
+                    ui.label("Front Part: ");
+                    ui.label("ℹ").on_hover_text("the node ahead of the joint, turned around it - the wheels stay outside of it, the controller carries them");
+                    runtime_dirty |= part_combo(ui, "vehicle_joint_front", &mut self.articulation.front_node, &mut self.articulation.front_uuid, &parts);
+                });
+                ui.horizontal(|ui|
+                {
+                    ui.label("Rear Part: ");
+                    runtime_dirty |= part_combo(ui, "vehicle_joint_rear", &mut self.articulation.rear_node, &mut self.articulation.rear_uuid, &parts);
+                });
+
+                slider(ui, "Front Share", "of the bend, the rest turns the rear the other way", &mut self.articulation.front_share, 0.0..=1.0, 2);
+                slider(ui, "Bend Rate", "degrees/s the bend changes at most", &mut self.articulation.rate, 5.0..=200.0, 0);
             });
         }
 

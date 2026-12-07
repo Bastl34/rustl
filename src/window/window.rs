@@ -161,6 +161,7 @@ impl ApplicationHandler<CustomEvent> for AppState
             winit::event::WindowEvent::ScaleFactorChanged { scale_factor, .. } => app.interface.resize(None, Some(scale_factor.clone())),
             winit::event::WindowEvent::RedrawRequested =>
             {
+                app.interface.create_blank_cursor(event_loop);
                 app.interface.update();
 
                 if app.interface.check_exit()

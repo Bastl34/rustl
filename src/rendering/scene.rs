@@ -6,6 +6,7 @@ use strum_macros::EnumCount;
 use wgpu::{CommandEncoder, TextureView, RenderPassColorAttachment, BindGroup, util::DeviceExt};
 
 use crate::rendering::particles::ParticleRenderer;
+use crate::rendering::post_process::PostProcess;
 use crate::{component_downcast, component_downcast_mut, console_debug, console_error, console_log, console_warning, helper::image::float32_to_grayscale, render_item_impl_default, rendering::{bind_groups::{debug_volumes::DebugVolumesBindGroup, depth_export::DepthExportBindGroup, hzb_downsample::HZBDownsampleBindGroup, hzb_occlusion_check::HZBOcclusionCheckBindGroup, ssao::{SsaoBindGroup, SsaoUniform}}, bounding_boxes::{BOUNDING_BOX_FLAG_OCCLUSION_TEST, BoundingBox, BoundingBoxesBuffer}, compute_pipeline::ComputePipeline, debug_volumes::{BOUNDING_BOX_COLOR, BOUNDING_SPHERE_COLOR, DebugVolume, DebugVolumeList, DebugVolumesBuffer}, draw_slots::{DRAW_INDEXED_ARGS_SIZE, DrawSlot, DrawSlotsBuffer, IndirectArgsBuffers}, gpu_timer::{GpuPassTimes, GpuTimer, GpuTimerPass, GpuTimerSegment}, hzb_cull_buffer::HZBCullBuffer, visibility::VisibilityBuffer}, resources::resources, state::{helper::render_item::{RenderItem, get_render_item, get_render_item_mut}, scene::{camera::{Camera, CameraData}, components::{self, alpha::Alpha, component::{Component, ComponentBox}, joint::Joint, material::{BlendMode, TextureType}, mesh::Mesh, transformation::Transformation}, node::{Node, NodeItem}, scene::SceneData}, state::{DEFAULT_XRAY_ALPHA, ENGINE_INTERNAL_TAG_PREFX, RenderTimes, RunMode, State, take_elapsed_ms}}};
 
 use super::{wgpu::WGpu, pipeline::Pipeline, custom_shader, texture::Texture, camera::CameraBuffer, instance::InstanceBuffer, vertex_buffer::VertexBuffer, light::LightBuffer, shadow::{self, ShadowBuffer}, bind_groups::{light_cam_scene::LightCamSceneBindGroup, skeleton_morph_target::SkeletonMorphTargetBindGroup}, material::MaterialBuffer, helper::buffer::create_empty_buffer, skeleton::SkeletonBuffer, morph_target::MorphTarget};
@@ -299,6 +300,9 @@ pub struct Scene
     // particle emitters as camera facing quads
     particles: ParticleRenderer,
 
+    // Camera::post_effects
+    post_process: PostProcess,
+
     // one slot per (node, mesh) draw - the slot index is the fixed offset into the indirect
     // args buffers and connects the cpu-recorded draws with the gpu culling results
     draw_slots: DrawSlotsBuffer,
@@ -441,6 +445,8 @@ impl Scene
 
             // WebGL can not read the depth texture (like ssao) - no soft particles there
             particles: ParticleRenderer::new(wgpu, resources::load_string("shader/particles.wgsl").unwrap().replace("[SOFT_PARTICLES]", if state.rendering_adapter.ssao_support { "true" } else { "false" }), resources::load_string("shader/particles_shadow.wgsl").unwrap()),
+
+            post_process: PostProcess::new(),
 
             draw_slots: DrawSlotsBuffer::new(wgpu),
             culling_state_hash: 0,
@@ -865,6 +871,17 @@ impl Scene
         }
 
         self.render_pipelines[pipe as usize].get()
+    }
+
+    // the outline hull of a material: through its material shader (vertex hook) or the builtin one
+    fn outline_pipeline(&self, shader_key: u64) -> &wgpu::RenderPipeline
+    {
+        if let Some(outline) = self.custom_pipelines.get(&shader_key).and_then(|pipelines| pipelines.outline.as_ref())
+        {
+            return outline.get();
+        }
+
+        self.render_pipelines[RenderPipelineType::Outline as usize].get()
     }
 
     pub fn update_light_cameras_shadows(&mut self, wgpu: &mut WGpu, scene: &mut crate::state::scene::scene::Scene, shadow_map_size: u32, shadow_enabled_changed: bool, ssao_params_changed: bool)
@@ -2578,6 +2595,12 @@ impl Scene
                 render_result.draw_calls += self.particles.render(view, msaa_view, &self.depth_buffer_texture.get_view(), encoder, cam_data, cam.id);
             }
 
+            // ********** post effects (the debug volumes stay sharp) **********
+            if !cam.post_effects.is_empty()
+            {
+                self.post_process.render(wgpu, encoder, view, msaa_view, cam, self.start_time.elapsed().as_secs_f32());
+            }
+
             // ********** debug bounding volumes **********
             if self.draw_debug_volumes() && self.debug_volumes_buffer.count > 0
             {
@@ -2591,6 +2614,8 @@ impl Scene
             times.passes += take_elapsed_ms(&mut start_time);
             i += 1;
         }
+
+        self.post_process.end_frame();
 
         // resolve the gpu timestamps into the readback buffer (read back in the next frame)
         if let Some(gpu_timer) = gpu_timer.as_mut() { gpu_timer.resolve(encoder); }
@@ -3428,7 +3453,7 @@ impl Scene
 
                                         if outline
                                         {
-                                            pass.set_pipeline(self.render_pipelines[RenderPipelineType::Outline as usize].get());
+                                            pass.set_pipeline(self.outline_pipeline(shader_key));
                                             pass.draw_indexed_indirect(args_buffer, slot * DRAW_INDEXED_ARGS_SIZE);
                                             draw_calls += 1;
                                         }
@@ -3443,7 +3468,7 @@ impl Scene
 
                                 if outline
                                 {
-                                    pass.set_pipeline(self.render_pipelines[RenderPipelineType::Outline as usize].get());
+                                    pass.set_pipeline(self.outline_pipeline(shader_key));
                                     pass.draw_indexed(0..vertex_buffer.get_index_count(), 0, 0..instance_buffer.get_count() as _);
                                     draw_calls += 1;
                                 }

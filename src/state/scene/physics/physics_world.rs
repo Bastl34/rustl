@@ -4119,6 +4119,12 @@ impl PhysicsWorld
         }
     }
 
+    // where a dynamic entry's body is drawn: a kinematic one (a trailer moved by the network) where it was sent, like the vehicles
+    fn entry_shown_pose(step_pose: &Option<(Pose, Pose)>, body: &RigidBody, alpha: f32) -> Pose
+    {
+        if body.body_type() == RigidBodyType::KinematicPositionBased { *body.next_position() } else { Self::step_interpolated(step_pose, *body.position(), alpha) }
+    }
+
     fn apply_vehicles(&mut self) -> usize
     {
         let alpha = self.interpolation_alpha();
@@ -4215,7 +4221,7 @@ impl PhysicsWorld
                 continue;
             }
 
-            let pose = Self::step_interpolated(&self.entries[index].step_pose, *body.position(), alpha);
+            let pose = Self::entry_shown_pose(&self.entries[index].step_pose, body, alpha);
 
             // A degenerate shape or a zero mass can still make the solver produce NaN. Once
             // that reaches a transform it spreads through every derived value and takes the
@@ -4282,6 +4288,7 @@ impl PhysicsWorld
                 // an attached collider only catches up with its body in a step, and nothing steps while editing
                 let pose = match (body, collider.position_wrt_parent())
                 {
+                    (Some(body), Some(offset)) if self.running && entry.body_type == PhysicsBodyType::Dynamic => Self::entry_shown_pose(&entry.step_pose, body, alpha) * *offset,
                     (Some(body), Some(offset)) if self.running => Self::step_interpolated(&entry.step_pose, *body.position(), alpha) * *offset,
                     (Some(body), Some(offset)) => *body.position() * *offset,
                     _ => *collider.position()
@@ -4656,6 +4663,17 @@ impl PhysicsWorld
         if let Some(body) = self.bodies.get(vehicle.body)
         {
             vehicle.place_riders(body.position());
+        }
+    }
+
+    // the chassis in a new shape (a frame joint bending), mass and inertia stay as set
+    pub fn set_vehicle_shape(&mut self, node_id: u32, shape: SharedShape)
+    {
+        let Some(vehicle) = self.vehicles.get(&node_id) else { return; };
+
+        if let Some(collider) = self.colliders.get_mut(vehicle.collider)
+        {
+            collider.set_shape(shape);
         }
     }
 

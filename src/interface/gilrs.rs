@@ -2,6 +2,14 @@ use gilrs::Gilrs;
 
 use crate::{helper::generic::get_secs, input::gamepad::{Gamepad, GamepadAxis, GamepadButton, GamepadPowerInfo}, state::state::State};
 
+// --controller<n> on the command line: only gamepad n (xinput slot, 1 based) is used, the others are ignored
+fn gamepad_allowed(uid: usize) -> bool
+{
+    static ONLY: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let only = ONLY.get_or_init(|| std::env::args().find_map(|arg| arg.strip_prefix("--controller")?.trim_start_matches('=').parse().ok()));
+    only.is_none_or(|n| uid + 1 == n)
+}
+
 pub fn gilrs_initialize(state: &mut State, gilrs: &mut Gilrs)
 {
     // gilrs lists only the connected ones - the rest keeps its player id until it times out
@@ -19,6 +27,7 @@ pub fn gilrs_initialize(state: &mut State, gilrs: &mut Gilrs)
     for (uid, gamepad) in gilrs.gamepads()
     {
         let uid: usize = uid.into();
+        if !gamepad_allowed(uid) { continue; }
 
         if state.io.input_manager.gamepad_by_uid_mut(uid).is_none()
         {

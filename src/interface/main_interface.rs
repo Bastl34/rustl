@@ -14,7 +14,7 @@ use winit::dpi::PhysicalPosition;
 use winit::event::ElementState;
 use winit::keyboard::ModifiersKeyState;
 use winit::event_loop::ActiveEventLoop;
-use winit::window::{Window, Fullscreen, CursorGrabMode, Icon, WindowId};
+use winit::window::{Window, Fullscreen, CursorGrabMode, Icon, WindowId, CustomCursor, CursorIcon};
 
 use crate::helper::concurrency::execution_queue::ExecutionQueue;
 use crate::helper::platform::is_mac;
@@ -28,6 +28,8 @@ use crate::output::audio_device::AudioDevice;
 use crate::state::resources::utilities::resource_utils::play_and_forget_sound;
 use crate::state::scene::utilities::scene_utils::highlight_and_unhighlight_scene_meshes;
 use crate::{console_debug, console_error, console_log, rendering};
+use crate::rendering::post_process::PostTarget;
+use crate::state::scene::post_effect::PostEffect;
 use crate::rendering::egui::EGui;
 use crate::rendering::scene::Scene;
 use crate::rendering::wgpu::WGpu;
@@ -58,6 +60,9 @@ pub struct MainInterface
     // an app drew its ui into the main window this frame (play mode / exports)
     app_ui: bool,
 
+    // the scenes render into it while a camera has post effects
+    post_target: PostTarget,
+
     gilrs: Option<Gilrs>,
 
     // the gamepad rumbles still playing (dropped when their time is up)
@@ -67,11 +72,21 @@ pub struct MainInterface
     // the game releases the mouse on Esc or focus loss, a click captures it again
     #[cfg(not(feature = "editor"))]
     mouse_released: bool,
+    // the game wanted the mouse last frame: wanting it again (its menu closed) takes it back
+    #[cfg(not(feature = "editor"))]
+    capture_was_wanted: bool,
+
+    // a click right after the window got the focus only focuses it - the game does not get it
+    focus_click_until: Option<Instant>,
 
     // the cursor is hidden and grabbed - only while the window has the focus
     mouse_captured: bool,
+    // a visible cursor held inside a fullscreen game window (its menus) - it does not wander onto another monitor
+    mouse_confined: bool,
     // the grab holds the cursor in place (wayland, macos) - no centering
     mouse_locked: bool,
+    // windows: a transparent cursor image while captured - winit's ShowCursor hiding can stay stuck on visible (cursor in the middle)
+    blank_cursor: Option<CustomCursor>,
 
     // the browser releases the pointer lock on Esc itself
     #[cfg(all(not(feature = "editor"), target_arch = "wasm32"))]
@@ -150,6 +165,8 @@ impl MainInterface
             project_app_started: false,
             app_ui: false,
 
+            post_target: PostTarget::new(),
+
             gilrs,
 
             #[cfg(not(target_arch = "wasm32"))]
@@ -158,9 +175,15 @@ impl MainInterface
             // the browser only grants the pointer lock on a click
             #[cfg(not(feature = "editor"))]
             mouse_released: cfg!(target_arch = "wasm32"),
+            #[cfg(not(feature = "editor"))]
+            capture_was_wanted: false,
+
+            focus_click_until: None,
 
             mouse_captured: false,
+            mouse_confined: false,
             mouse_locked: false,
+            blank_cursor: None,
 
             #[cfg(all(not(feature = "editor"), target_arch = "wasm32"))]
             pointer_lock_seen: false,
@@ -685,6 +708,11 @@ impl MainInterface
                     state.stats.gpu_hzb_time = None;
                     state.stats.gpu_egui_time = None;
 
+                    // post effects read what a camera rendered: the scenes render into a texture then (the surface can not be read)
+                    let surface = self.context.wgpu.surface_config();
+                    let post_view = self.post_target.prepare(&self.context.wgpu, post_effects_needed(state), surface.width, surface.height);
+                    let scene_view = post_view.as_ref().unwrap_or(&view);
+
                     let effective_run_mode = state.view_run_mode();
                     for scene in &mut state.scenes
                     {
@@ -711,7 +739,7 @@ impl MainInterface
                         state.stats.render_times.notify += take_elapsed_ms(&mut start_time);
 
                         // render scene
-                        let render_results =  render_scene.render(&mut self.context.wgpu, &view, &msaa_view, &mut engine_encoder, scene);
+                        let render_results =  render_scene.render(&mut self.context.wgpu, scene_view, &msaa_view, &mut engine_encoder, scene);
                         let parts = render_scene.render_times;
                         let times = &mut state.stats.render_times;
                         times.prep += parts.prep;
@@ -770,6 +798,11 @@ impl MainInterface
                         state.stats.render_times.results += take_elapsed_ms(&mut start_time);
 
                         scene.render_item = render_item;
+                    }
+
+                    if post_view.is_some()
+                    {
+                        self.post_target.present(&mut engine_encoder, &view);
                     }
 
                     state.stats.engine_render_time = engine_render_time.elapsed().as_micros() as f32 / 1000.0;
@@ -967,6 +1000,10 @@ impl MainInterface
             {
                 self.mouse_captured = captured;
                 self.context.window.set_cursor_visible(!captured);
+                if let Some(blank) = &self.blank_cursor
+                {
+                    if captured { self.context.window.set_cursor(blank.clone()); } else { self.context.window.set_cursor(CursorIcon::Default); }
+                }
 
                 if !captured
                 {
@@ -974,7 +1011,14 @@ impl MainInterface
                 }
                 else
                 {
-                    // locked first: wayland only lets the app set the position of a locked cursor - windows and x11 can only confine it (centered every frame)
+                    // windows' lock holds the cursor where it is - into the middle first (back from alt tab it sat outside, clicks hit other windows);
+                    // centering every frame instead kept the cursor from leaving on alt tab
+                    if cfg!(windows)
+                    {
+                        let size = self.context.window.inner_size();
+                        _ = self.context.window.set_cursor_position(PhysicalPosition::new(size.width as f64 / 2.0, size.height as f64 / 2.0));
+                    }
+                    // locked first: wayland only lets the app set the position of a locked cursor - x11 can only confine it (centered every frame)
                     self.mouse_locked = self.context.window.set_cursor_grab(CursorGrabMode::Locked).is_ok();
                     if !self.mouse_locked
                     {
@@ -984,6 +1028,14 @@ impl MainInterface
                         });
                     }
                 }
+            }
+
+            let confine = !captured && state.in_focus && self.app_ui && self.context.window.fullscreen().is_some() && !cfg!(target_arch = "wasm32");
+            if confine != self.mouse_confined
+            {
+                self.mouse_confined = confine;
+                if confine { _ = self.context.window.set_cursor_grab(CursorGrabMode::Confined); }
+                else if !captured { _ = self.context.window.set_cursor_grab(CursorGrabMode::None); }
             }
         }
 
@@ -1186,6 +1238,16 @@ impl MainInterface
             {
                 app.exit(&mut self.context);
             }
+
+            // the post effects of the game end with it
+            let state = &mut *(self.context.state.borrow_mut());
+            for scene in &mut state.scenes
+            {
+                for cam in &mut scene.cameras
+                {
+                    cam.post_effects.clear();
+                }
+            }
         }
     }
 
@@ -1253,6 +1315,12 @@ impl MainInterface
     fn update_game_mouse_capture(&mut self)
     {
         let wanted = self.game_capture_wanted(&self.context.state.borrow());
+        // the game takes the mouse again itself (its menu closed): a release by Esc ends - the web's pointer lock needs a click
+        if wanted && !self.capture_was_wanted && !cfg!(target_arch = "wasm32")
+        {
+            self.mouse_released = false;
+        }
+        self.capture_was_wanted = wanted;
         let state = &mut *(self.context.state.borrow_mut());
 
         #[cfg(target_arch = "wasm32")]
@@ -1278,18 +1346,26 @@ impl MainInterface
         let recapture_click = matches!(event, winit::event::WindowEvent::MouseInput { state: ElementState::Pressed, .. }) &&
         {
             let state = self.context.state.borrow();
+            let hidden = !*state.io.input_manager.mouse.visible.get_ref();
             #[cfg(not(feature = "editor"))]
             let back = self.mouse_released && self.game_capture_wanted(&state);
             #[cfg(feature = "editor")]
-            let back = !self.mouse_captured && !*state.io.input_manager.mouse.visible.get_ref();
-            back
+            let back = !self.mouse_captured && hidden;
+            back || hidden && self.focus_click_until.is_some_and(|until| Instant::now() < until)
         };
 
+        if let winit::event::WindowEvent::Focused(focus) = event
+        {
+            self.focus_click_until = if *focus { Some(Instant::now() + std::time::Duration::from_millis(150)) } else { None };
+        }
+
+        // desktop: the focus back (alt tab) takes the mouse back at once - the browser's pointer lock needs a click
         #[cfg(not(feature = "editor"))]
         match event
         {
             winit::event::WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed && event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) => self.mouse_released = true,
-            winit::event::WindowEvent::Focused(false) => self.mouse_released = true,
+            winit::event::WindowEvent::Focused(false) if cfg!(target_arch = "wasm32") => self.mouse_released = true,
+            winit::event::WindowEvent::Focused(true) if !cfg!(target_arch = "wasm32") => self.mouse_released = false,
             winit::event::WindowEvent::MouseInput { state: ElementState::Pressed, .. } => self.mouse_released = false,
             winit::event::WindowEvent::Touch(touch) if touch.phase == winit::event::TouchPhase::Started => self.mouse_released = false,
             _ => {}
@@ -1514,6 +1590,13 @@ impl MainInterface
         self.context.egui.create_pending_viewport_windows(event_loop, &self.context.wgpu, icon);
     }
 
+    // windows only: the transparent cursor for the captured mouse (winit needs the active event loop to make it)
+    pub fn create_blank_cursor(&mut self, event_loop: &ActiveEventLoop)
+    {
+        if !cfg!(windows) || self.blank_cursor.is_some() { return; }
+        if let Ok(source) = CustomCursor::from_rgba(vec![0u8; 4], 1, 1, 0, 0) { self.blank_cursor = Some(event_loop.create_custom_cursor(source)); }
+    }
+
     pub fn device_input(&mut self, event: &winit::event::DeviceEvent)
     {
         let global_state = &mut *(self.context.state.borrow_mut());
@@ -1543,4 +1626,14 @@ impl MainInterface
             });
         }
     }
+}
+// a camera that renders this frame has post effects (screenshots need no post target: their texture can be read)
+fn post_effects_needed(state: &State) -> bool
+{
+    let run_mode = state.view_run_mode();
+
+    state.scenes.iter().filter(|scene| scene.visible && scene.active && scene.render_item.is_some()).any(|scene|
+    {
+        scene.cameras.iter().any(|cam| scene.is_camera_active(cam, run_mode) && cam.post_effects.iter().any(PostEffect::is_active))
+    })
 }

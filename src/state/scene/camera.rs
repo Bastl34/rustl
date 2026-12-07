@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize, Serializer};
 
 use crate::{console_log, helper::{change_tracker::ChangeTracker, math::{approx_equal, approx_zero}, option_or_id::OptionOrId}, state::{helper::render_item::RenderItemOption, scene::{camera_controller::pan_controller::PanController, utilities::tags::Tags}, state::{InputOutput, RunMode}}};
 
+use super::post_effect::PostEffect;
 use super::{camera_controller::{camera_controller::CameraControllerBox, fly_controller::FlyController, target_rotation_controller::TargetRotationController}, layers::LAYER_MASK_ALL, manager::id_manager, node::NodeItem};
 
 use crate::state::scene::exporter::serialization_helper;
@@ -277,6 +278,10 @@ pub struct Camera
 
     #[serde(skip, default)]
     pub visible_nodes_last_frame: Vec<u32>,
+
+    // on what this camera rendered, in order - app code sets them, they end with play
+    #[serde(skip, default)]
+    pub post_effects: Vec<PostEffect>,
 }
 
 impl Default for Camera
@@ -363,6 +368,7 @@ impl Camera
             indirect_args_render_item: None,
 
             visible_nodes_last_frame: Vec::new(),
+            post_effects: Vec::new(),
         }
     }
 

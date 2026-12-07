@@ -49,6 +49,27 @@ impl Pipeline
         pipe
     }
 
+    // the outline hull of a material shader: its vertex hook moves the hull along
+    pub fn new_outline_material(wgpu: &mut WGpu, name: &str, shader: &ShaderModule, constants: Vec<(String, f64)>, bind_group_layouts: &[&BindGroupLayout], reverse_z: bool, samples: u32) -> Pipeline
+    {
+        let mut pipe = Self
+        {
+            name: name.to_string(),
+            fragment_attachment: true,
+            additive: false,
+
+            shader: shader.clone(),
+            pipeline: None,
+            constants,
+            fs_entry: "fs_outline",
+            outline: true,
+        };
+
+        pipe.create_std(wgpu, bind_group_layouts, true, true, true, reverse_z, true, samples, wgpu::PolygonMode::Fill);
+
+        pipe
+    }
+
     // shadow pipeline of a material shader (vertex hook + alpha test in fs_material)
     pub fn new_shadow_material(wgpu: &mut WGpu, name: &str, shader: &ShaderModule, constants: Vec<(String, f64)>, bind_group_layouts: &[&BindGroupLayout]) -> Pipeline
     {

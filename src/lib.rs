@@ -23,6 +23,7 @@ pub mod rendering
     pub mod hzb_cull_buffer;
     pub mod draw_slots;
     pub mod gpu_timer;
+    pub mod post_process;
 
     pub mod bind_groups
     {
@@ -108,6 +109,7 @@ pub mod state
 
             pub mod vehicle
             {
+                pub mod articulation;
                 pub mod engine;
                 pub mod engine_sound;
                 pub mod presets;
@@ -134,6 +136,7 @@ pub mod state
         }
 
         pub mod camera;
+        pub mod post_effect;
         pub mod light;
         pub mod instance;
         pub mod layers;
@@ -322,6 +325,7 @@ pub mod prelude
     pub use crate::state::state::State;
     pub use crate::state::scene::scene::Scene;
     pub use crate::state::scene::node::{Node, NodeItem};
+    pub use crate::state::scene::post_effect::{PostEffect, PostShader};
     pub use crate::state::scene::components::transformation::Transformation;
     pub use crate::{console_log, console_warning, console_error, console_success, console_debug, component_downcast, component_downcast_mut};
     pub use nalgebra::{Point2, Point3, Vector2, Vector3, Vector4};

@@ -225,7 +225,7 @@ pub fn compose(base: &str, shader: &str) -> String
 }
 
 // e.g. "fn param_tint() -> vec4<f32> { return vec4<f32>(custom_param(1u), custom_param(2u), custom_param(3u), custom_param(4u)); }"
-fn param_accessor(param: &ShaderParam) -> String
+pub fn param_accessor(param: &ShaderParam) -> String
 {
     let wgsl_type = param.param_type.wgsl_type();
 
@@ -243,7 +243,7 @@ fn param_accessor(param: &ShaderParam) -> String
 }
 
 // "// @param" lines parse_params skips (unknown type, no ':', no slot left) would only show up as a missing param_ function
-fn check_params(shader: &str) -> Result<(), String>
+pub fn check_params(shader: &str) -> Result<(), String>
 {
     let mut params = parse_params(shader).into_iter().peekable();
 
@@ -280,6 +280,7 @@ pub struct CustomPipelines
     pub color: Vec<Pipeline>, // COLOR_VARIANTS
     pub depth: Vec<Pipeline>, // DEPTH_VARIANTS - empty without a material shader (builtin depth)
     pub shadow: Option<Pipeline>, // None = builtin shadow
+    pub outline: Option<Pipeline>, // the outline hull through the vertex hook - None = builtin outline
     pub warning: Option<String>, // why the builtin shadow is used
 }
 
@@ -309,6 +310,7 @@ pub fn build_pipelines(wgpu: &mut WGpu, base: &String, shadow_base: &String, mat
         }).collect(),
         depth: vec![],
         shadow: None,
+        outline: None,
         warning: None,
     };
 
@@ -322,6 +324,9 @@ pub fn build_pipelines(wgpu: &mut WGpu, base: &String, shadow_base: &String, mat
     {
         Pipeline::new_color(wgpu, &name, &module, "fs_depth", constants.clone(), bind_group_layouts, *depth_compare, *depth_write, false, reverse_z, 1, wgpu::PolygonMode::Fill)
     }).collect();
+
+    // the outline hull: same module, so the vertex hook moves it like the mesh
+    pipelines.outline = Some(Pipeline::new_outline_material(wgpu, &format!("{} outline", name), &module, constants.clone(), bind_group_layouts, reverse_z, samples));
 
     // shadow: the material shader has to compile in shadow.wgsl as well (fewer things available there)
     let shadow_source = Pipeline::prepare_shader(&compose(shadow_base, shader), 0);
