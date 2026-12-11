@@ -31,7 +31,7 @@ pub struct RenderData<'a>
 #[derive(Copy, Clone)]
 pub struct UpdateResult
 {
-    pub scene_changed: bool,
+    pub pipeline_inputs_changed: bool, // max lights / environment texture: pipelines, material bind groups + lights rebuilt this frame
     pub nodes_amount: usize,
     pub bounding_boxes_buffer_recreated: bool,
     pub debug_volumes_buffer_recreated: bool,
@@ -46,7 +46,7 @@ impl UpdateResult
     {
         Self
         {
-            scene_changed: false,
+            pipeline_inputs_changed: false,
             nodes_amount: 0,
             bounding_boxes_buffer_recreated: false,
             debug_volumes_buffer_recreated: false,
@@ -55,6 +55,15 @@ impl UpdateResult
             instances_updated: false,
         }
     }
+}
+
+// the scene data that is more than values of the scene uniform: the light array's size, the environment texture (id, enabled)
+type PipelineInputs = (u32, Option<(Option<u32>, bool)>);
+
+fn pipeline_inputs(data: &SceneData) -> PipelineInputs
+{
+    let environment = data.environment_texture.as_ref().map(|state| (state.get().map(|texture| texture.read().unwrap().id), state.enabled));
+    (data.max_lights, environment)
 }
 
 #[derive(Clone)]
@@ -244,6 +253,7 @@ pub struct Scene
     ssao_supported: bool,
 
     update_result: UpdateResult,
+    pipeline_inputs: PipelineInputs, // as the pipelines / material bind groups were built with
 
     render_pipelines: Vec<Pipeline>,
     compute_pipelines: Vec<ComputePipeline>,
@@ -402,6 +412,7 @@ impl Scene
             ssao_supported: state.rendering_adapter.ssao_support,
 
             update_result: UpdateResult::new(),
+            pipeline_inputs: pipeline_inputs(scene.get_data()),
 
             render_pipelines: vec![],
             custom_pipelines: HashMap::new(),
@@ -519,10 +530,20 @@ impl Scene
         // material shaders / feature sets: rebuilt with the current settings (msaa, wireframe, ...)
         self.custom_pipelines.clear();
         let max_lights = scene.get_data().max_lights;
+        let default_env_map = scene.get_data().environment_texture.clone();
         for (_material_id, material) in &scene.materials
         {
             let mut material = material.write().unwrap();
             let material = material.as_any_mut().downcast_mut::<MaterialComponent>().unwrap();
+
+            // changed, not uploaded yet (an msaa switch comes before update): uploaded first, else its pipelines land under its old key
+            let stale = material.get_base().render_item.as_ref().is_some_and(|item| get_render_item::<MaterialBuffer>(item).shader_key != custom_shader::shader_key(material));
+            if stale
+            {
+                material.get_data_mut().consume_change();
+                material.get_base_mut().render_item = Some(Box::new(MaterialBuffer::new(wgpu, material, default_env_map.clone(), None)));
+            }
+
             self.ensure_custom_pipelines(wgpu, material, max_lights);
         }
 
@@ -772,7 +793,7 @@ impl Scene
 
                 self.ensure_custom_pipelines(wgpu, material, max_lights);
             }
-            else if material_changed || self.update_result.scene_changed
+            else if material_changed || self.update_result.pipeline_inputs_changed
             {
                 let mut render_item = material.get_base_mut().render_item.take();
 
@@ -892,7 +913,7 @@ impl Scene
 
         // cameras can arrive before any light (loading) - their bind group needs the buffer anyway
         let all_lights_changed = all_lights_changed || scene.lights_render_item.is_none();
-        if all_lights_changed || self.update_result.scene_changed || shadow_enabled_changed
+        if all_lights_changed || self.update_result.pipeline_inputs_changed || shadow_enabled_changed
         {
             if scene.lights_render_item.is_none()
             {
@@ -1738,20 +1759,24 @@ impl Scene
         self.update_textures(wgpu, scene);
 
         let mut all_nodes = Scene::list_all_child_nodes(&scene.nodes, false);
-        let scene_changed = scene.get_data_mut().consume_change();
-        self.update_result.scene_changed = scene_changed;
+        // gamma / exposure / toon / ibl live in the scene uniform only: written, nothing rebuilt (a rebuild stalls for 100s of ms)
+        let data_changed = scene.get_data_mut().consume_change();
+        let inputs = pipeline_inputs(scene.get_data());
+        let pipeline_inputs_changed = data_changed && inputs != self.pipeline_inputs;
+        if data_changed
+        {
+            self.update_buffer(wgpu, scene);
+        }
+
+        self.update_result.pipeline_inputs_changed = pipeline_inputs_changed;
         self.update_result.nodes_amount = all_nodes.len();
 
         self.update_materials(wgpu, scene);
 
-        if scene_changed
+        if pipeline_inputs_changed
         {
-            console_log!("scene data changed -> recreate materials/lights/pipelines");
-
-            // update scene buffer
-            self.update_buffer(wgpu, scene);
-
-            // update pipelines
+            console_log!("pipeline inputs changed -> recreate materials/lights/pipelines");
+            self.pipeline_inputs = inputs;
             self.create_pipelines(wgpu, scene, true);
         }
 
