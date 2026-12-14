@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use image::{DynamicImage, ImageBuffer, Rgba};
 use wgpu::{Device, Queue, Surface, SurfaceConfiguration, CommandEncoder, TextureView, SurfaceTexture, Buffer, Texture};
@@ -41,6 +41,8 @@ pub struct WGpu
     surface_config: SurfaceConfiguration,
     surface_format: wgpu::TextureFormat,
     supports_mailbox: bool,
+
+    lost: Arc<Mutex<Option<String>>>,
 }
 
 impl WGpu
@@ -155,10 +157,19 @@ impl WGpu
             }
         };
 
-        // a lost device fails everything silently afterwards (no rendering, every map_async errors) -> say why
-        device.set_device_lost_callback(|reason, msg|
+        // a lost device fails everything silently afterwards (the next buffer creation panics) -> remembered, the window loop exits cleanly
+        let lost = Arc::new(Mutex::new(None));
+        let lost_reason = lost.clone();
+        device.set_device_lost_callback(move |reason, msg|
         {
-            console_error!("gpu device lost ({:?}): {}", reason, msg);
+            if matches!(reason, wgpu::DeviceLostReason::Destroyed)
+            {
+                return;
+            }
+
+            let msg = if msg.is_empty() { format!("{:?}", reason) } else { msg };
+            console_error!("gpu device lost: {}", msg);
+            *lost_reason.lock().unwrap() = Some(msg);
         });
 
         // web: the default handler panics - inside a js callback that only traps the callback and the message gets lost -> log it
@@ -276,6 +287,7 @@ impl WGpu
             surface_config,
             surface_format,
             supports_mailbox,
+            lost,
         };
 
         wgpu.create_msaa_texture(1);
@@ -286,6 +298,12 @@ impl WGpu
     pub fn device(&self) -> &Device
     {
         &self.device
+    }
+
+    // Some(reason): the device is gone - no gpu work any more
+    pub fn lost(&self) -> Option<String>
+    {
+        self.lost.lock().unwrap().clone()
     }
 
     pub fn queue_mut(&self) -> &Queue

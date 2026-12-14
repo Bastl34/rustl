@@ -276,8 +276,19 @@ impl MainInterface
         &self.context.window
     }
 
+    // Some(reason): the gpu device is gone - the window loop exits
+    pub fn device_lost(&self) -> Option<String>
+    {
+        self.context.wgpu.lost()
+    }
+
     pub fn resize(&mut self, dimensions: Option<winit::dpi::PhysicalSize<u32>>, scale_factor: Option<f64>)
     {
+        if self.device_lost().is_some()
+        {
+            return;
+        }
+
         let mut width;
         let mut height;
 
@@ -360,6 +371,11 @@ impl MainInterface
     pub fn update(&mut self)
     {
         if self.context.window_minimized && !self.project_app.as_ref().map_or(false, |a| a.allow_window_minimized_updates())
+        {
+            return;
+        }
+
+        if self.device_lost().is_some()
         {
             return;
         }
@@ -624,6 +640,12 @@ impl MainInterface
             }
             let app_post_update_time = app_post_update_time.elapsed().as_micros() as f32 / 1000.0;
 
+            // lost during this frame: the render items would create gpu objects on the dead device
+            if self.device_lost().is_some()
+            {
+                return;
+            }
+
             let state = &mut *(self.context.state.borrow_mut());
             state.stats.app_update_time += app_post_update_time;
 
@@ -689,6 +711,11 @@ impl MainInterface
 
 
         // ******************** render ********************
+        if self.device_lost().is_some()
+        {
+            return;
+        }
+
         crate::notify_observable!(&mut self.context, on_before_render);
 
         if let Some((output, view, msaa_view)) = self.context.wgpu.start_render()

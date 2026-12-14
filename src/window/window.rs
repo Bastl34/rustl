@@ -11,6 +11,7 @@ use crate::interface::main_interface::MainInterface;
 struct WindowApp
 {
     interface: MainInterface,
+    exited: bool,
 }
 
 impl WindowApp
@@ -21,7 +22,24 @@ impl WindowApp
         Self
         {
             interface,
+            exited: false,
         }
+    }
+
+    // gpu device lost: every new gpu object would panic -> the regular exit (the app saves), then the loop ends
+    fn exit_on_device_lost(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) -> bool
+    {
+        let Some(reason) = self.interface.device_lost() else { return false; };
+
+        if !self.exited
+        {
+            self.exited = true;
+            crate::console_error!("gpu device lost ({}) - exiting", reason);
+            event_loop.exit();
+            self.interface.exit();
+        }
+
+        true
     }
 }
 
@@ -154,6 +172,11 @@ impl ApplicationHandler<CustomEvent> for AppState
             AppState::Uninitialized(_) => return,
         };
 
+        if app.exit_on_device_lost(event_loop)
+        {
+            return;
+        }
+
         // other egui windows (e.g. the assets window) - they are rendered with the main window
         if window_id != app.interface.window().id()
         {
@@ -169,6 +192,11 @@ impl ApplicationHandler<CustomEvent> for AppState
             {
                 app.interface.create_blank_cursor(event_loop);
                 app.interface.update();
+
+                if app.exit_on_device_lost(event_loop)
+                {
+                    return;
+                }
 
                 if app.interface.check_exit()
                 {
