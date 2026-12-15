@@ -78,13 +78,17 @@ pub struct ProjectExportDirs
 
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mac: String,
+
+    // folder of the last Steam zip - empty: dist/
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub steam_zip: String,
 }
 
 impl ProjectExportDirs
 {
     pub fn is_empty(&self) -> bool
     {
-        self.web.is_empty() && self.windows.is_empty() && self.linux.is_empty() && self.mac.is_empty()
+        self.web.is_empty() && self.windows.is_empty() && self.linux.is_empty() && self.mac.is_empty() && self.steam_zip.is_empty()
     }
 }
 

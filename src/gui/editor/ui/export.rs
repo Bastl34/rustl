@@ -215,6 +215,7 @@ pub struct ExportDialog
     pub dev: bool,
     pub zip: bool,
     pub dmg: bool,
+    pub steam_zip: bool,
     pub problems_only: bool,
 
     status_bar_height: f32,
@@ -224,6 +225,7 @@ pub struct ExportDialog
     started: Option<Instant>,
     target_dir: Option<PathBuf>,
     zip_path: Option<PathBuf>,
+    steam_zip_path: Option<PathBuf>,
 }
 
 impl ExportDialog
@@ -237,6 +239,7 @@ impl ExportDialog
             dev: false,
             zip: false,
             dmg: false,
+            steam_zip: false,
             problems_only: false,
             status_bar_height: 30.0,
             run: Arc::new(Mutex::new(ExportRun::new())),
@@ -244,6 +247,7 @@ impl ExportDialog
             started: None,
             target_dir: None,
             zip_path: None,
+            steam_zip_path: None,
         }
     }
 
@@ -261,25 +265,38 @@ impl ExportDialog
         self.open = true;
     }
 
-    fn start(&mut self, project_path: &str, out_dir: &str, zip_name: Option<String>, dmg_name: Option<String>)
+    fn start(&mut self, project_path: &str, out_dir: &str, zip_name: Option<String>, dmg_name: Option<String>, steam_zip_path: Option<PathBuf>)
     {
         let root = repo_root();
-        let target_dir = match out_dir.trim()
+
+        // Steam zip: a fresh build folder of its own, removed again after zipping - only the zip stays
+        let staging = steam_zip_path.is_some().then(|| root.join("target").join("export_steam").join(self.platform.arg()));
+        if let Some(dir) = &staging
         {
-            "" => root.join("dist").join(self.platform.arg()),
-            dir => root.join(dir),
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        let target_dir = match (&staging, out_dir.trim())
+        {
+            (Some(dir), _) => dir.clone(),
+            (None, "") => root.join("dist").join(self.platform.arg()),
+            (None, dir) => root.join(dir),
         };
 
         // next to the build folder, not inside it
-        let zip_path = zip_name.map(|name| target_dir.parent().unwrap_or(&target_dir).join(name));
-        let dmg_path = dmg_name.map(|name| target_dir.parent().unwrap_or(&target_dir).join(name));
+        let zip_path = match steam_zip_path
+        {
+            Some(path) => Some(path),
+            None => zip_name.map(|name| target_dir.parent().unwrap_or(&target_dir).join(name)),
+        };
+        let dmg_path = dmg_name.filter(|_| staging.is_none()).map(|name| target_dir.parent().unwrap_or(&target_dir).join(name));
 
         let mut args = vec![BUILD_SCRIPT.to_string(), format!("--platform={}", self.platform.arg())];
         if self.dev
         {
             args.push("--dev".to_string());
         }
-        if !out_dir.trim().is_empty()
+        if staging.is_some() || !out_dir.trim().is_empty()
         {
             args.push(format!("--out={}", target_dir.display()));
         }
@@ -289,11 +306,20 @@ impl ExportDialog
             let mut run = self.run.lock().unwrap();
             *run = ExportRun::new();
             run.status = ExportStatus::Running;
+            if let Some(dir) = &staging
+            {
+                run.push(LineKind::Info, format!("Steam zip: built in {} (removed afterwards)", dir.display()));
+            }
             run.push(LineKind::Info, format!("> node {}", args.iter().map(|arg| if arg.contains(' ') { format!("\"{}\"", arg) } else { arg.clone() }).collect::<Vec<_>>().join(" ")));
         }
 
         self.started = Some(Instant::now());
-        self.target_dir = Some(target_dir.clone());
+        // "Open Folder": the build folder, for the Steam zip the folder of the zip
+        self.target_dir = match (&staging, &zip_path)
+        {
+            (Some(_), Some(zip)) => zip.parent().map(Path::to_path_buf),
+            _ => Some(target_dir.clone()),
+        };
         self.zip_path = zip_path.clone();
         self.pid = None;
 
@@ -360,13 +386,18 @@ impl ExportDialog
                 if let Some(zip_path) = &zip_path
                 {
                     run.lock().unwrap().push(LineKind::Info, format!("zipping to {}", zip_path.display()));
-                    packages.push(("zip", zip_path.clone(), write_zip(&target_dir, zip_path, &run)));
+                    packages.push(("zip", zip_path.clone(), write_zip(&target_dir, zip_path, staging.is_some(), &run)));
                 }
                 if let Some(dmg_path) = &dmg_path
                 {
                     run.lock().unwrap().push(LineKind::Info, format!("creating disk image {}", dmg_path.display()));
                     packages.push(("dmg", dmg_path.clone(), write_dmg(&target_dir, dmg_path, &run)));
                 }
+            }
+
+            if let Some(dir) = &staging
+            {
+                let _ = std::fs::remove_dir_all(dir);
             }
 
             let mut run = run.lock().unwrap();
@@ -473,10 +504,17 @@ fn package_file_name(name: &str, version: &str, platform: ExportPlatform, projec
     format!("{}.{}", file, extension)
 }
 
-// the files of the build folder below a folder named like the zip, a partial zip is removed again
-fn write_zip(dir: &Path, zip_path: &Path, run: &Arc<Mutex<ExportRun>>) -> anyhow::Result<()>
+// <name>_<version>_<platform>_steam.zip
+fn steam_zip_file_name(name: &str, version: &str, platform: ExportPlatform, project_path: &str) -> String
 {
-    let result = pack_zip(dir, zip_path, run);
+    let zip = package_file_name(name, version, platform, project_path, "zip");
+    format!("{}_steam.zip", zip.trim_end_matches(".zip"))
+}
+
+// the files of the build folder below a folder named like the zip (flat: at the top, Steam takes the zip as the depot), a partial zip is removed again
+fn write_zip(dir: &Path, zip_path: &Path, flat: bool, run: &Arc<Mutex<ExportRun>>) -> anyhow::Result<()>
+{
+    let result = pack_zip(dir, zip_path, flat, run);
     if result.is_err()
     {
         let _ = std::fs::remove_file(zip_path);
@@ -484,12 +522,17 @@ fn write_zip(dir: &Path, zip_path: &Path, run: &Arc<Mutex<ExportRun>>) -> anyhow
     result
 }
 
-fn pack_zip(dir: &Path, zip_path: &Path, run: &Arc<Mutex<ExportRun>>) -> anyhow::Result<()>
+fn pack_zip(dir: &Path, zip_path: &Path, flat: bool, run: &Arc<Mutex<ExportRun>>) -> anyhow::Result<()>
 {
     let root = zip_path.file_stem().map(|stem| stem.to_string_lossy().to_string()).unwrap_or_default();
 
     let mut files = vec![];
     collect_files(dir, &mut files)?;
+
+    if let Some(parent) = zip_path.parent()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
 
     let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     let mut writer = zip::ZipWriter::new(std::fs::File::create(zip_path)?);
@@ -512,7 +555,8 @@ fn pack_zip(dir: &Path, zip_path: &Path, run: &Arc<Mutex<ExportRun>>) -> anyhow:
         #[cfg(unix)]
         let options = { use std::os::unix::fs::PermissionsExt; options.unix_permissions(std::fs::metadata(&file)?.permissions().mode()) };
 
-        writer.start_file(format!("{}/{}", root, relative.join("/")), options)?;
+        let name = relative.join("/");
+        writer.start_file(if flat { name } else { format!("{}/{}", root, name) }, options)?;
         std::io::copy(&mut std::fs::File::open(&file)?, &mut writer)?;
     }
 
@@ -710,30 +754,53 @@ pub fn create_modal_export(editor_state: &mut EditorState, state: &mut State, ct
                 });
                 ui.end_row();
 
-                ui.label("Target folder");
-                // buttons first from the right, the text field takes exactly the rest (otherwise the window grows every frame)
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui|
+                if dialog.steam_zip
                 {
-                    let out_dir = dialog.platform.export_dir(export_dirs);
-
-                    if ui.add_enabled(!out_dir.is_empty(), egui::Button::new("✖")).on_hover_text("use dist/").clicked()
+                    let folder = steam_zip_folder(export_dirs);
+                    let zip = folder.join(steam_zip_file_name(&state.project.name, &state.project.version, dialog.platform, project_path.as_deref().unwrap_or("")));
+                    ui.label("Zip file");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui|
                     {
-                        out_dir.clear();
-                    }
-
-                    if ui.button("📁").on_hover_text("choose folder").clicked()
-                    {
-                        if let Some(dir) = rfd::FileDialog::new().set_directory(repo_root()).pick_folder()
+                        if ui.button("📁").on_hover_text("open the folder").clicked()
                         {
-                            *out_dir = dir.display().to_string();
+                            let _ = std::fs::create_dir_all(&folder);
+                            open_with_default_app(&folder);
                         }
-                    }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui|
+                        {
+                            ui.add(egui::Label::new(RichText::new(zip.display().to_string()).weak()).truncate())
+                                .on_hover_text("suggestion - the export asks where to save the zip");
+                        });
+                    });
+                    ui.end_row();
+                }
+                else
+                {
+                    ui.label("Target folder");
+                    // buttons first from the right, the text field takes exactly the rest (otherwise the window grows every frame)
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui|
+                    {
+                        let out_dir = dialog.platform.export_dir(export_dirs);
 
-                    let hint = format!("empty: dist/{}", dialog.platform.arg());
-                    ui.add(egui::TextEdit::singleline(out_dir).hint_text(hint).desired_width(ui.available_width()))
-                        .on_hover_text("saved per platform with the project, relative paths start at the repo root");
-                });
-                ui.end_row();
+                        if ui.add_enabled(!out_dir.is_empty(), egui::Button::new("✖")).on_hover_text("use dist/").clicked()
+                        {
+                            out_dir.clear();
+                        }
+
+                        if ui.button("📁").on_hover_text("choose folder").clicked()
+                        {
+                            if let Some(dir) = rfd::FileDialog::new().set_directory(repo_root()).pick_folder()
+                            {
+                                *out_dir = dir.display().to_string();
+                            }
+                        }
+
+                        let hint = format!("empty: dist/{}", dialog.platform.arg());
+                        ui.add(egui::TextEdit::singleline(out_dir).hint_text(hint).desired_width(ui.available_width()))
+                            .on_hover_text("saved per platform with the project, relative paths start at the repo root");
+                    });
+                    ui.end_row();
+                }
 
                 ui.label("Options");
                 ui.horizontal(|ui|
@@ -741,12 +808,15 @@ pub fn create_modal_export(editor_state: &mut EditorState, state: &mut State, ct
                     ui.checkbox(&mut dialog.dev, "Dev build").on_hover_text("faster build, slower app");
                     let project_file = project_path.as_deref().unwrap_or("");
                     let zip_name = package_file_name(&state.project.name, &state.project.version, dialog.platform, project_file, "zip");
-                    ui.checkbox(&mut dialog.zip, "Create zip").on_hover_text(format!("packs the build into {} next to the target folder", zip_name));
+                    ui.add_enabled(!dialog.steam_zip, egui::Checkbox::new(&mut dialog.zip, "Create zip")).on_hover_text(format!("packs the build into {} next to the target folder", zip_name));
                     if dialog.platform == ExportPlatform::Mac
                     {
                         let dmg_name = package_file_name(&state.project.name, &state.project.version, dialog.platform, project_file, "dmg");
-                        ui.checkbox(&mut dialog.dmg, "Create dmg").on_hover_text(format!("disk image {} with the app and a link to Applications, next to the target folder", dmg_name));
+                        ui.add_enabled(!dialog.steam_zip, egui::Checkbox::new(&mut dialog.dmg, "Create dmg")).on_hover_text(format!("disk image {} with the app and a link to Applications, next to the target folder", dmg_name));
                     }
+                    let steam_name = steam_zip_file_name(&state.project.name, &state.project.version, dialog.platform, project_file);
+                    ui.checkbox(&mut dialog.steam_zip, "Steam zip").on_hover_text(format!(
+                        "only a zip ({}, the export asks where): built in a fresh folder that is removed afterwards, the files at the top of the zip - for the upload on Steamworks", steam_name));
                 });
                 ui.end_row();
 
@@ -887,9 +957,46 @@ pub fn create_modal_export(editor_state: &mut EditorState, state: &mut State, ct
         editor_state.export.cancel();
     }
 
-    if start
+    if start && (!editor_state.export.steam_zip || pick_steam_zip(editor_state, state))
     {
         start_export(editor_state, state);
+    }
+}
+
+// Steam zip: where to save it (save dialog, the folder of the last one), false when cancelled
+fn pick_steam_zip(editor_state: &mut EditorState, state: &State) -> bool
+{
+    let dirs = &mut editor_state.project_local.export_dirs;
+    let project_file = editor_state.project_path.as_deref().unwrap_or("");
+    let name = steam_zip_file_name(&state.project.name, &state.project.version, editor_state.export.platform, project_file);
+    let folder = steam_zip_folder(dirs);
+    let _ = std::fs::create_dir_all(&folder);
+
+    let Some(mut path) = rfd::FileDialog::new().set_title("Save Steam zip").set_directory(&folder).set_file_name(&name).add_filter("zip", &["zip"]).save_file() else { return false; };
+
+    // "x_1.0.0_windows_steam" has no .zip yet - with_extension would cut at the version dot
+    if !path.to_string_lossy().to_lowercase().ends_with(".zip")
+    {
+        let mut file = path.into_os_string();
+        file.push(".zip");
+        path = PathBuf::from(file);
+    }
+
+    if let Some(parent) = path.parent()
+    {
+        dirs.steam_zip = parent.display().to_string();
+    }
+    editor_state.export.steam_zip_path = Some(path);
+    true
+}
+
+// the folder of the last Steam zip, else dist/
+fn steam_zip_folder(dirs: &ProjectExportDirs) -> PathBuf
+{
+    match dirs.steam_zip.trim()
+    {
+        "" => repo_root().join("dist"),
+        dir => repo_root().join(dir),
     }
 }
 
@@ -929,9 +1036,11 @@ fn run_export(editor_state: &mut EditorState, state: &mut State)
 
         let out_dir = editor_state.export.platform.export_dir(&mut editor_state.project_local.export_dirs).clone();
         let platform = editor_state.export.platform;
-        let zip_name = editor_state.export.zip.then(|| package_file_name(&state.project.name, &state.project.version, platform, &path, "zip"));
-        let dmg_name = (editor_state.export.dmg && platform == ExportPlatform::Mac).then(|| package_file_name(&state.project.name, &state.project.version, platform, &path, "dmg"));
-        editor_state.export.start(&path, &out_dir, zip_name, dmg_name);
+        let steam = editor_state.export.steam_zip;
+        let zip_name = (editor_state.export.zip && !steam).then(|| package_file_name(&state.project.name, &state.project.version, platform, &path, "zip"));
+        let dmg_name = (editor_state.export.dmg && !steam && platform == ExportPlatform::Mac).then(|| package_file_name(&state.project.name, &state.project.version, platform, &path, "dmg"));
+        let steam_path = if steam { editor_state.export.steam_zip_path.clone() } else { None };
+        editor_state.export.start(&path, &out_dir, zip_name, dmg_name, steam_path);
     }
 }
 
