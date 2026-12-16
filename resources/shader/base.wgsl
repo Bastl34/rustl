@@ -21,6 +21,10 @@ override USE_SHADOWS: bool = true;
 override USE_FOG: bool = true;
 override USE_NORMAL_MAP: bool = true;
 override USE_PROJECTED_MAPPING: bool = true;
+override USE_UV23: bool = true; // a texture reads uv set 2 or 3
+override USE_ENV_REFLECTION: bool = true; // reflectivity above 0
+override USE_IBL: bool = true; // diffuse ibl intensity above 0
+override TEXTURE_MASK: u32 = 0xFFFFFFFFu; // the texture slots (textures_used bits) the material has - the code of the others is left out
 
 // ****************************** structs ******************************
 
@@ -123,28 +127,23 @@ struct InstanceInput
     @location(15) locked: f32,
 };
 
+// few varyings: each one costs every triangle its setup and the fragment shader registers (intel: simd width) - what the
+// fragment shader can get itself is not passed (view direction from the position, tangent frame from the normal)
 struct VertexOutput
 {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) tex_coords_0_1: vec4<f32>,
-    @location(1) tex_coords_2_3: vec4<f32>,
+    @location(1) tex_coords_2_3: vec4<f32>, // only read with USE_UV23
     @location(2) position: vec3<f32>,
     @location(3) normal: vec3<f32>,
-    @location(4) bitangent: vec3<f32>,
-    @location(5) tangent: vec3<f32>,
 
-    @location(6) view_dir: vec3<f32>,
+    @location(4) color: vec4<f32>,
+    @location(5) highlight_locked: vec2<f32>, // x = highlight, y = locked (of the instance)
 
-    @location(7) color: vec4<f32>,
-    @location(8) highlight: f32,
-    @location(9) locked: f32,
-
-    @location(10) weights: vec4<f32>, // just for debugging
-
-    @location(11) object_position: vec3<f32>, // object/local space (pre model matrix) - for object space texture mapping
-    @location(12) object_normal: vec3<f32>,   // object/local space geometric normal - for object space texture mapping
-    @location(13) model_rotation: vec4<f32>,  // object -> world rotation (quaternion) - for object space mapped normals
-    @location(14) object_origin: vec3<f32>, // material shaders: world position of the object origin
+    @location(6) object_position: vec3<f32>, // object/local space (pre model matrix) - for object space texture mapping
+    @location(7) object_normal: vec3<f32>,   // object/local space geometric normal - for object space texture mapping
+    @location(8) model_rotation: vec4<f32>,  // object -> world rotation (quaternion) - for object space mapped normals
+    @location(9) object_origin: vec3<f32>, // material shaders: world position of the object origin
 };
 
 // ****************************** inputs / bindings ******************************
@@ -421,15 +420,6 @@ fn vertex_main(model: VertexInput, instance: InstanceInput, outline: bool) -> Ve
     world_position = vec4<f32>(vertex.position, 1.0);
     normal = vertex.normal;
 
-    var tangent = cross(normal, vec3<f32>(0.0, 1.0, 0.0));
-
-    if length(tangent) <= 0.0001
-    {
-        tangent = cross(normal, vec3<f32>(0.0, 0.0, 1.0));
-    }
-
-    var bitangent = cross(normal, tangent);
-
 
     var out: VertexOutput;
     out.clip_position = camera.view_proj * world_position;
@@ -445,9 +435,6 @@ fn vertex_main(model: VertexInput, instance: InstanceInput, outline: bool) -> Ve
 
     out.position = world_position.xyz / world_position.w;
     out.normal = normal;
-    out.tangent = tangent;
-    out.bitangent = bitangent;
-    out.view_dir = camera.view_pos.xyz - out.position;
 
     // object space position/normal (raw, not normalized - fragment shader normalizes the normal for the mapping projection)
     // divide by w: skinning accumulates w = sum(weights) - max() keeps a weightless vertex at (0,0,0) instead of NaN
@@ -462,11 +449,8 @@ fn vertex_main(model: VertexInput, instance: InstanceInput, outline: bool) -> Ve
     {
         out.color *= vertex.color;
     }
-    out.highlight = instance.highlight;
-    out.locked = instance.locked;
+    out.highlight_locked = vec2<f32>(instance.highlight, instance.locked);
     out.object_origin = vertex.object_position;
-
-    out.weights = model.weights;
 
     // hidden instances (visible = false gives alpha 0) - opaque materials ignore the alpha, so they leave the view volume
     if (instance.color.a <= 0.0)
@@ -608,26 +592,32 @@ const TEXTURE_INDEX_CUSTOM3: u32 = 13u;
 const TEXTURE_INDEX_DEPTH: u32 = 14u;
 
 
-fn has_ambient_texture() -> bool            { return (material.textures_used & (1u << 1u)) != 0u; }
-fn has_base_texture() -> bool               { return (material.textures_used & (1u << 2u)) != 0u; }
-fn has_specular_texture() -> bool           { return (material.textures_used & (1u << 3u)) != 0u; }
-fn has_normal_texture() -> bool             { return (material.textures_used & (1u << 4u)) != 0u; }
-fn has_alpha_texture() -> bool              { return (material.textures_used & (1u << 5u)) != 0u; }
-fn has_roughness_texture() -> bool          { return (material.textures_used & (1u << 6u)) != 0u; }
-fn has_ambient_occlusion_texture() -> bool  { return (material.textures_used & (1u << 7u)) != 0u; }
-fn has_reflectivity_texture() -> bool       { return (material.textures_used & (1u << 8u)) != 0u; }
-fn has_shininess_texture() -> bool          { return (material.textures_used & (1u << 9u)) != 0u; }
-fn has_environment_sampler_texture() -> bool        { return (material.textures_used & (1u << 10u)) != 0u; }
+fn has_ambient_texture() -> bool            { return (material.textures_used & TEXTURE_MASK & (1u << 1u)) != 0u; }
+fn has_base_texture() -> bool               { return (material.textures_used & TEXTURE_MASK & (1u << 2u)) != 0u; }
+fn has_specular_texture() -> bool           { return (material.textures_used & TEXTURE_MASK & (1u << 3u)) != 0u; }
+fn has_normal_texture() -> bool             { return (material.textures_used & TEXTURE_MASK & (1u << 4u)) != 0u; }
+fn has_alpha_texture() -> bool              { return (material.textures_used & TEXTURE_MASK & (1u << 5u)) != 0u; }
+fn has_roughness_texture() -> bool          { return (material.textures_used & TEXTURE_MASK & (1u << 6u)) != 0u; }
+fn has_ambient_occlusion_texture() -> bool  { return (material.textures_used & TEXTURE_MASK & (1u << 7u)) != 0u; }
+fn has_reflectivity_texture() -> bool       { return (material.textures_used & TEXTURE_MASK & (1u << 8u)) != 0u; }
+fn has_shininess_texture() -> bool          { return (material.textures_used & TEXTURE_MASK & (1u << 9u)) != 0u; }
+fn has_environment_sampler_texture() -> bool        { return (material.textures_used & TEXTURE_MASK & (1u << 10u)) != 0u; }
 
-fn has_custom0_sampler_texture() -> bool            { return (material.textures_used & (1u << 11u)) != 0u; }
-fn has_custom1_sampler_texture() -> bool            { return (material.textures_used & (1u << 12u)) != 0u; }
-fn has_custom2_sampler_texture() -> bool            { return (material.textures_used & (1u << 13u)) != 0u; }
-fn has_custom3_sampler_texture() -> bool            { return (material.textures_used & (1u << 14u)) != 0u; }
+fn has_custom0_sampler_texture() -> bool            { return (material.textures_used & TEXTURE_MASK & (1u << 11u)) != 0u; }
+fn has_custom1_sampler_texture() -> bool            { return (material.textures_used & TEXTURE_MASK & (1u << 12u)) != 0u; }
+fn has_custom2_sampler_texture() -> bool            { return (material.textures_used & TEXTURE_MASK & (1u << 13u)) != 0u; }
+fn has_custom3_sampler_texture() -> bool            { return (material.textures_used & TEXTURE_MASK & (1u << 14u)) != 0u; }
 
-fn has_depth_sampler_texture() -> bool              { return (material.textures_used & (1u << 15u)) != 0u; }
+fn has_depth_sampler_texture() -> bool              { return (material.textures_used & TEXTURE_MASK & (1u << 15u)) != 0u; }
 
 // https://learnopengl.com/PBR/IBL/Diffuse-irradiance
 const inv_atan: vec2<f32> = vec2<f32>(0.1591, 0.3183);
+// fragment -> camera (not normalized): the same as an interpolated varying, the difference is linear
+fn view_vector(in: VertexOutput) -> vec3<f32>
+{
+    return camera.view_pos.xyz - in.position;
+}
+
 fn sphericalCoords(direction: vec3<f32>) -> vec2<f32>
 {
     var uv = vec2<f32>(atan2(direction.z, direction.x), asin(direction.y));
@@ -664,11 +654,11 @@ fn get_uv(in: VertexOutput, texture_index: u32) -> vec2<f32>
     {
         return in.tex_coords_0_1.zw;
     }
-    else if (uv_index == 2)
+    else if (USE_UV23 && uv_index == 2)
     {
         return in.tex_coords_2_3.xy;
     }
-    else if (uv_index == 3)
+    else if (USE_UV23 && uv_index == 3)
     {
         return in.tex_coords_2_3.zw;
     }
@@ -1115,7 +1105,7 @@ fn shadow_factor(light_index: i32, world_pos: vec3<f32>) -> vec3<f32>
 // reflection with the env map (specular IBL), zero without env map or reflectivity
 fn environment_reflection(in: VertexOutput, normal: vec3<f32>, view_dir: vec3<f32>) -> vec3<f32>
 {
-    if (!has_environment_sampler_texture() || material.reflectivity <= 0.001)
+    if (!USE_ENV_REFLECTION || !has_environment_sampler_texture() || material.reflectivity <= 0.001)
     {
         return vec3<f32>(0.0);
     }
@@ -1192,7 +1182,7 @@ fn custom_fragment(in: CustomSurfaceInput, color: vec3<f32>) -> vec3<f32> { retu
 
 fn surface_input(in: VertexOutput) -> CustomSurfaceInput
 {
-    return CustomSurfaceInput(in.position, in.object_position, normalize(in.normal), in.tex_coords_0_1.xy, in.color, normalize(in.view_dir), in.object_origin);
+    return CustomSurfaceInput(in.position, in.object_position, normalize(in.normal), in.tex_coords_0_1.xy, in.color, normalize(view_vector(in)), in.object_origin);
 }
 
 // the outline hull: its color with the fog and tone mapping of the surfaces
@@ -1203,7 +1193,7 @@ fn fs_outline(in: VertexOutput) -> @location(0) vec4<f32>
     let linear_fog = scene.fog_end > scene.fog_start + 0.0001;
     if (USE_FOG && (scene.fog_density > 0.0001 || linear_fog) && material.no_fog == 0u)
     {
-        let fog_distance = length(in.view_dir);
+        let fog_distance = length(view_vector(in));
         var fog_factor = 1.0 - exp(-scene.fog_density * fog_distance);
         if (linear_fog)
         {
@@ -1250,8 +1240,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32>
 
     // normal
     var normal = in.normal;
-    var tangent = in.tangent;
-    var bitangent = in.bitangent;
+    // tangent frame from the normal (as the vertex shader did it before - only normal maps need it)
+    var tangent = cross(in.normal, vec3<f32>(0.0, 1.0, 0.0));
+    if (length(tangent) <= 0.0001)
+    {
+        tangent = cross(in.normal, vec3<f32>(0.0, 0.0, 1.0));
+    }
+    var bitangent = cross(in.normal, tangent);
 
     // normal mapping
     if (USE_NORMAL_MAP && has_normal_texture())
@@ -1380,12 +1375,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32>
         // env map reflection on top (shine of pre-lit surfaces)
         if (material.unlit_shading != 0u)
         {
-            color += environment_reflection(in, normal, normalize(in.view_dir));
+            color += environment_reflection(in, normal, normalize(view_vector(in)));
         }
     }
     else
     {
-        let view_dir = normalize(in.view_dir);
+        let view_dir = normalize(view_vector(in));
 
         var specular = material.specular_color;
         if (has_specular_texture())
@@ -1550,7 +1545,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32>
 
         // Diffuse IBL (Irradiance)
         let ibl_diffuse_intensity = material.ibl_diffuse_intensity * scene.ibl_diffuse_intensity;
-        if (has_environment_sampler_texture() && ibl_diffuse_intensity > 0.001)
+        if (USE_IBL && has_environment_sampler_texture() && ibl_diffuse_intensity > 0.001)
         {
             let sphere_coords = sphericalCoords(normal);
             let environment_map_levels = textureNumLevels(tex_environment) - 1u;
@@ -1578,7 +1573,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32>
     let linear_fog = scene.fog_end > scene.fog_start + 0.0001;
     if (USE_FOG && (scene.fog_density > 0.0001 || linear_fog) && material.no_fog == 0u)
     {
-        let fog_distance = length(in.view_dir);
+        let fog_distance = length(view_vector(in));
         var fog_factor = 1.0 - exp(-scene.fog_density * fog_distance);
         if (linear_fog)
         {
@@ -1616,12 +1611,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32>
     }
 
     // locked color
-    if (in.highlight > 0.0001 && in.locked > 0.0001)
+    if (in.highlight_locked.x > 0.0001 && in.highlight_locked.y > 0.0001)
     {
         color = (color * 0.5) + (material.locked_color.rgb * 0.5);
     }
     // highlight color
-    else if (in.highlight > 0.0001)
+    else if (in.highlight_locked.x > 0.0001)
     {
         color = (color * 0.5) + (material.highlight_color.rgb * 0.5);
     }
@@ -1676,11 +1671,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32>
         discard;
     }
 
-    //return vec4<f32>(normalize(in.tangent.xyz), alpha);
     return vec4<f32>(color, alpha);
     //return vec4<f32>(1.0, 1.0, 1.0, alpha);
     //return vec4<f32>(object_color.r, object_color.g, object_color.b, alpha);
-    //return vec4<f32>(in.weights.r, in.weights.g, in.weights.b, alpha);
 
     //return textureSample(t_diffuse, s_diffuse, uv);
 

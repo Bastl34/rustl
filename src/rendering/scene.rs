@@ -1,14 +1,14 @@
-use std::{collections::HashMap, mem::swap, sync::{Arc, RwLock, RwLockReadGuard}, vec};
+use std::{collections::HashMap, mem::{self, swap}, sync::{Arc, RwLock, RwLockReadGuard}, vec};
 
 use nalgebra::{Matrix4, Point3, distance_squared};
 use strum::EnumCount;
 use strum_macros::EnumCount;
-use wgpu::{CommandEncoder, TextureView, RenderPassColorAttachment, BindGroup, util::DeviceExt};
+use wgpu::{CommandEncoder, TextureView, BindGroup, util::DeviceExt};
 
 use crate::rendering::particles::ParticleRenderer;
 use crate::{component_downcast, component_downcast_mut, console_debug, console_error, console_log, console_warning, helper::image::float32_to_grayscale, render_item_impl_default, rendering::{bind_groups::{debug_volumes::DebugVolumesBindGroup, depth_export::DepthExportBindGroup, hzb_downsample::HZBDownsampleBindGroup, hzb_occlusion_check::HZBOcclusionCheckBindGroup, ssao::{SsaoBindGroup, SsaoUniform}}, bounding_boxes::{BOUNDING_BOX_FLAG_OCCLUSION_TEST, BoundingBox, BoundingBoxesBuffer}, compute_pipeline::ComputePipeline, debug_volumes::{BOUNDING_BOX_COLOR, BOUNDING_SPHERE_COLOR, DebugVolume, DebugVolumeList, DebugVolumesBuffer}, draw_slots::{DRAW_INDEXED_ARGS_SIZE, DrawSlot, DrawSlotsBuffer, IndirectArgsBuffers}, gpu_timer::{GpuPassTimes, GpuTimer, GpuTimerPass, GpuTimerSegment}, hzb_cull_buffer::HZBCullBuffer, visibility::VisibilityBuffer}, resources::resources, state::{helper::render_item::{RenderItem, get_render_item, get_render_item_mut}, scene::{camera::{Camera, CameraData}, components::{self, alpha::Alpha, component::{Component, ComponentBox}, joint::Joint, material::{BlendMode, TextureType}, mesh::Mesh, transformation::Transformation}, node::{Node, NodeItem}, scene::SceneData}, state::{DEFAULT_XRAY_ALPHA, ENGINE_INTERNAL_TAG_PREFX, RenderTimes, RunMode, State, take_elapsed_ms}}};
 
-use super::{wgpu::WGpu, pipeline::Pipeline, custom_shader, texture::Texture, camera::CameraBuffer, instance::InstanceBuffer, vertex_buffer::VertexBuffer, light::LightBuffer, shadow::{self, ShadowBuffer}, bind_groups::{light_cam_scene::LightCamSceneBindGroup, skeleton_morph_target::SkeletonMorphTargetBindGroup}, material::MaterialBuffer, helper::buffer::create_empty_buffer, skeleton::SkeletonBuffer, morph_target::MorphTarget};
+use super::{wgpu::WGpu, pipeline::Pipeline, custom_shader, texture::Texture, camera::CameraBuffer, instance::{Instance, InstanceBuffer}, vertex_buffer::VertexBuffer, light::LightBuffer, shadow::{self, ShadowBuffer}, bind_groups::{light_cam_scene::LightCamSceneBindGroup, skeleton_morph_target::SkeletonMorphTargetBindGroup}, material::MaterialBuffer, helper::buffer::create_empty_buffer, skeleton::SkeletonBuffer, morph_target::MorphTarget};
 
 type MaterialComponent = crate::state::scene::components::material::Material;
 
@@ -25,7 +25,20 @@ pub struct RenderData<'a>
     alpha_index: i64,
     middle: Option<Point3::<f32>>,
     radius: Option<f32>,
+    // culled per instance for this camera: (camera id, visible instances) - drawn from the buffer in Scene::instance_culling
+    instances_culled: Option<(u32, u32)>,
 }
+
+// the visible instances of a node for one camera (per instance culling) - dropped when not used for a while (removed nodes)
+struct CulledInstances
+{
+    buffer: wgpu::Buffer,
+    capacity: usize,
+    used: u64,
+}
+
+const CULLED_INSTANCES_KEEP_FRAMES: u64 = 120;
+const SHADOW_VIEW_KEY: u32 = 0x8000_0000; // culled instance buffers of the shadow views: this bit + the atlas layer (cameras: their id)
 
 #[derive(Copy, Clone)]
 pub struct UpdateResult
@@ -317,6 +330,10 @@ pub struct Scene
     empty_skeleton: SkeletonBuffer,
     empty_morph_target: MorphTarget,
     empty_skeleton_morph_group: SkeletonMorphTargetBindGroup,
+
+    // per instance culling: the visible instances per (node id, camera id), written each frame
+    instance_culling: HashMap<(u32, u32), CulledInstances>,
+    render_frame: u64,
 }
 
 crate::render_item_send_sync!(Scene);
@@ -453,7 +470,10 @@ impl Scene
 
             empty_skeleton,
             empty_morph_target,
-            empty_skeleton_morph_group
+            empty_skeleton_morph_group,
+
+            instance_culling: HashMap::new(),
+            render_frame: 0,
         };
 
         render_scene.to_buffer(wgpu, scene);
@@ -545,17 +565,18 @@ impl Scene
         let expected_pipelines = if self.ssao_supported { RenderPipelineType::COUNT } else { RenderPipelineType::COUNT - 3 };
         if !re_create || self.render_pipelines.len() < expected_pipelines
         {
-            self.render_pipelines.push(Pipeline::new_std(wgpu, "depth pipe all", &self.depth_shader, &bind_group_layouts, scene.get_data().max_lights, true, true, true, self.reverse_z, true, 1, wgpu::PolygonMode::Fill));
-            self.render_pipelines.push(Pipeline::new_std(wgpu, "depth pipe no compare", &self.depth_shader, &bind_group_layouts, scene.get_data().max_lights, true, false, true, self.reverse_z, true, 1, wgpu::PolygonMode::Fill));
-            self.render_pipelines.push(Pipeline::new_std(wgpu, "depth pipe no write", &self.depth_shader, &bind_group_layouts, scene.get_data().max_lights, true, true, false, self.reverse_z, true, 1, wgpu::PolygonMode::Fill));
-            self.render_pipelines.push(Pipeline::new_std(wgpu, "depth pipe no compare no write", &self.depth_shader, &bind_group_layouts, scene.get_data().max_lights, true, false, false, self.reverse_z, true, 1, wgpu::PolygonMode::Fill));
+            // depth only: no color target, no fragment stage
+            self.render_pipelines.push(Pipeline::new_std(wgpu, "depth pipe all", &self.depth_shader, &bind_group_layouts, scene.get_data().max_lights, true, true, true, self.reverse_z, false, 1, wgpu::PolygonMode::Fill));
+            self.render_pipelines.push(Pipeline::new_std(wgpu, "depth pipe no compare", &self.depth_shader, &bind_group_layouts, scene.get_data().max_lights, true, false, true, self.reverse_z, false, 1, wgpu::PolygonMode::Fill));
+            self.render_pipelines.push(Pipeline::new_std(wgpu, "depth pipe no write", &self.depth_shader, &bind_group_layouts, scene.get_data().max_lights, true, true, false, self.reverse_z, false, 1, wgpu::PolygonMode::Fill));
+            self.render_pipelines.push(Pipeline::new_std(wgpu, "depth pipe no compare no write", &self.depth_shader, &bind_group_layouts, scene.get_data().max_lights, true, false, false, self.reverse_z, false, 1, wgpu::PolygonMode::Fill));
         }
         else
         {
-            self.render_pipelines.get_mut(RenderPipelineType::Depth as usize).unwrap().re_create_std(wgpu, &bind_group_layouts, true, true, true, self.reverse_z, true, 1, wgpu::PolygonMode::Fill);
-            self.render_pipelines.get_mut(RenderPipelineType::DepthNoCompare as usize).unwrap().re_create_std(wgpu, &bind_group_layouts, true, false, true, self.reverse_z, true, 1, wgpu::PolygonMode::Fill);
-            self.render_pipelines.get_mut(RenderPipelineType::DepthNoWrite as usize).unwrap().re_create_std(wgpu, &bind_group_layouts, true, true, false, self.reverse_z, true, 1, wgpu::PolygonMode::Fill);
-            self.render_pipelines.get_mut(RenderPipelineType::DepthNoWriteNoCompare as usize).unwrap().re_create_std(wgpu, &bind_group_layouts, true, false, false, self.reverse_z, true, 1, wgpu::PolygonMode::Fill);
+            self.render_pipelines.get_mut(RenderPipelineType::Depth as usize).unwrap().re_create_std(wgpu, &bind_group_layouts, true, true, true, self.reverse_z, false, 1, wgpu::PolygonMode::Fill);
+            self.render_pipelines.get_mut(RenderPipelineType::DepthNoCompare as usize).unwrap().re_create_std(wgpu, &bind_group_layouts, true, false, true, self.reverse_z, false, 1, wgpu::PolygonMode::Fill);
+            self.render_pipelines.get_mut(RenderPipelineType::DepthNoWrite as usize).unwrap().re_create_std(wgpu, &bind_group_layouts, true, true, false, self.reverse_z, false, 1, wgpu::PolygonMode::Fill);
+            self.render_pipelines.get_mut(RenderPipelineType::DepthNoWriteNoCompare as usize).unwrap().re_create_std(wgpu, &bind_group_layouts, true, false, false, self.reverse_z, false, 1, wgpu::PolygonMode::Fill);
         }
 
         // ********** color pass **********
@@ -2253,6 +2274,7 @@ impl Scene
                 alpha_index: node.settings.alpha_index,
                 middle: bounding_sphere.map(|(center, _)| center),
                 radius: bounding_sphere.map(|(_, radius)| radius),
+                instances_culled: None,
             };
 
             let i = *rendering_group_map.entry(render_group_id).or_insert_with(||
@@ -2406,21 +2428,15 @@ impl Scene
             {
                 for (solid_objects, transparent_objects) in &mut render_groups_frustum_culled
                 {
-                    // sort solid objects front-to-back for early-z / occlusion culling
-                    if occlusion_active
+                    // sort solid objects front-to-back for early-z (the hidden pixels are not shaded) and the occlusion culling
+                    // something around the camera (sky sphere, far terrain) by its far side: it is behind the rest, drawn first it would be shaded everywhere and painted over
+                    solid_objects.sort_by_cached_key(|item|
                     {
-                        solid_objects.sort_by(|a, b|
-                        {
-                            let a_middle = a.middle.unwrap_or(Point3::origin());
-                            let b_middle = b.middle.unwrap_or(Point3::origin());
-
-                            let a_dist = distance_squared(&a_middle, &cam_pos);
-                            let b_dist = distance_squared(&b_middle, &cam_pos);
-
-                            // front-to-back: smaller distance first
-                            a_dist.total_cmp(&b_dist)
-                        });
-                    }
+                        let distance = distance_squared(&item.middle.unwrap_or(Point3::origin()), &cam_pos).sqrt();
+                        let radius = item.radius.unwrap_or(0.0);
+                        let key = if radius > distance { distance + radius } else { distance };
+                        (key * 16.0) as u64
+                    });
 
                     // sort transparent objects back-to-front for alpha blending
                     transparent_objects.sort_by(|a, b|
@@ -2446,6 +2462,20 @@ impl Scene
                             b_dist.total_cmp(&a_dist)
                         }
                     });
+                }
+            }
+
+            // ********** per instance culling **********
+            // nodes with many instances (vegetation chunks): only the instances in the view - a chunk is often only partly in it
+            if self.frustum_culling
+            {
+                for (solid_objects, transparent_objects) in &mut render_groups_frustum_culled
+                {
+                    for item in solid_objects.iter_mut().chain(transparent_objects.iter_mut())
+                    {
+                        let eye = (!item.has_transparency).then_some(&cam_data.eye_pos);
+                        item.instances_culled = self.cull_instances(wgpu, item.node, cam.id, eye, |center, radius| cam_data.frustum_planes.is_sphere_visible(center, radius));
+                    }
                 }
             }
 
@@ -2592,12 +2622,63 @@ impl Scene
             i += 1;
         }
 
+        // the culled instance buffers of nodes / cameras not drawn for a while go
+        self.render_frame += 1;
+        let frame = self.render_frame;
+        self.instance_culling.retain(|_, culled| culled.used + CULLED_INSTANCES_KEEP_FRAMES >= frame);
+
         // resolve the gpu timestamps into the readback buffer (read back in the next frame)
         if let Some(gpu_timer) = gpu_timer.as_mut() { gpu_timer.resolve(encoder); }
         self.gpu_timer = gpu_timer;
         self.render_times = times;
 
         render_results
+    }
+
+    // the instances of a node in a view (camera or shadow view: key), copied into its buffer for this view - None: draw all (not culled per instance or all visible)
+    // with an eye: front to back - the near instances hide the far ones before they are shaded (early depth test)
+    fn cull_instances(&mut self, wgpu: &mut WGpu, node: &Node, key: u32, eye: Option<&Point3<f32>>, in_view: impl Fn(&Point3<f32>, f32) -> bool) -> Option<(u32, u32)>
+    {
+        if !node.settings.frustum_culling { return None; }
+
+        let instance_buffer = get_render_item::<InstanceBuffer>(node.instance_render_item.as_ref()?);
+        if instance_buffer.instance_spheres.is_empty() || instance_buffer.instance_spheres.len() != instance_buffer.data.len() { return None; }
+
+        let mut visible: Vec<(u32, Instance)> = instance_buffer.instance_spheres.iter().zip(instance_buffer.data.iter())
+            .filter(|((center, radius), _)| in_view(center, *radius))
+            .map(|((center, _), instance)| (eye.map_or(0, |eye| (distance_squared(center, eye) * 16.0) as u32), *instance))
+            .collect();
+
+        if eye.is_some() { visible.sort_unstable_by_key(|(distance, _)| *distance); }
+        else if visible.len() == instance_buffer.data.len() { return None; }
+
+        let visible: Vec<Instance> = visible.into_iter().map(|(_, instance)| instance).collect();
+
+        if !visible.is_empty()
+        {
+            let frame = self.render_frame;
+            let key = (node.id, key);
+            let too_small = self.instance_culling.get(&key).map_or(true, |culled| culled.capacity < visible.len());
+            if too_small
+            {
+                // room to grow (the view turns): the next power of two, at most all instances
+                let capacity = visible.len().next_power_of_two().max(64).min(instance_buffer.data.len());
+                let buffer = wgpu.device().create_buffer(&wgpu::BufferDescriptor
+                {
+                    label: Some("culled instance buffer"),
+                    size: (capacity * mem::size_of::<Instance>()) as wgpu::BufferAddress,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.instance_culling.insert(key, CulledInstances { buffer, capacity, used: frame });
+            }
+
+            let culled = self.instance_culling.get_mut(&key).unwrap();
+            culled.used = frame;
+            wgpu.queue_mut().write_buffer(&culled.buffer, 0, bytemuck::cast_slice(&visible));
+        }
+
+        Some((key, visible.len() as u32))
     }
 
     pub fn create_hzb(&mut self, _wgpu: &mut WGpu, encoder: &mut CommandEncoder, cam: &Camera, timer_segment: Option<GpuTimerSegment>) -> u32
@@ -2737,7 +2818,7 @@ impl Scene
     }
 
     // returns the number of rendered shadow views and the number of shadow draw calls
-    pub fn render_shadows(&self, wgpu: &mut WGpu, encoder: &mut CommandEncoder, scene: &Box<crate::state::scene::scene::Scene>, render_groups: &Vec<(Vec<RenderData>, Vec<RenderData>)>, gpu_timer: Option<&mut GpuTimer>) -> (u32, u32)
+    pub fn render_shadows(&mut self, wgpu: &mut WGpu, encoder: &mut CommandEncoder, scene: &Box<crate::state::scene::scene::Scene>, render_groups: &Vec<(Vec<RenderData>, Vec<RenderData>)>, gpu_timer: Option<&mut GpuTimer>) -> (u32, u32)
     {
         if !self.shadow_enabled
         {
@@ -2769,6 +2850,28 @@ impl Scene
         // the begin timestamp is written by the first shadow pass and the end timestamp by the last one
         let timer_segment = if views_to_render.is_empty() { None } else { gpu_timer.and_then(|gpu_timer| gpu_timer.begin_segment(GpuTimerPass::Shadow)) };
 
+        // per instance culling: the instances in each shadow view (cascade beam, spot cone sphere, point light face) - first for all views,
+        // the passes below only read the buffers
+        let mut view_groups: Vec<Vec<(Vec<RenderData>, Vec<RenderData>)>> = Vec::with_capacity(views_to_render.len());
+        for shadow_view in views_to_render.iter().copied()
+        {
+            let mut groups = render_groups.clone();
+            if self.frustum_culling
+            {
+                for (solid_objects, transparent_objects) in &mut groups
+                {
+                    for item in solid_objects.iter_mut().chain(transparent_objects.iter_mut())
+                    {
+                        let casts = item.material.as_any().downcast_ref::<MaterialComponent>().map_or(true, |material| material.get_data().cast_shadow);
+                        if !casts { continue; }
+                        if item.middle.zip(item.radius).is_some_and(|(center, radius)| !shadow_view.intersects_sphere(&center, radius)) { continue; }
+                        item.instances_culled = self.cull_instances(wgpu, item.node, SHADOW_VIEW_KEY | shadow_view.layer, None, |center, radius| shadow_view.intersects_sphere(center, radius));
+                    }
+                }
+            }
+            view_groups.push(groups);
+        }
+
         let mut draw_calls: u32 = 0;
 
         for (i, shadow_view) in views_to_render.iter().copied().enumerate()
@@ -2796,7 +2899,7 @@ impl Scene
 
             // transparent objects only cast (cutout) shadows when their transparency is texture
             // driven (e.g. leaves) - uniform alpha materials are skipped in draw_phase
-            for (solid_objects, transparent_objects) in render_groups
+            for (solid_objects, transparent_objects) in &view_groups[i]
             {
                 draw_calls += self.draw_phase(&mut render_pass, &DrawPhase::Shadow { shadow_view }, solid_objects, None);
                 draw_calls += self.draw_phase(&mut render_pass, &DrawPhase::Shadow { shadow_view }, transparent_objects, None);
@@ -2977,49 +3080,22 @@ impl Scene
     }
 
     // batches: (nodes, optional indirect args buffer) - indirect batches are drawn gpu-driven
-    pub fn render_depth(&mut self, _wgpu: &mut WGpu, view: &TextureView, encoder: &mut CommandEncoder, batches: &[(&Vec<RenderData>, Option<&wgpu::Buffer>)], cam_data: &CameraData, light_cam_bind_group: &BindGroup, clear: bool, gpu_timer: Option<&mut GpuTimer>) -> u32
+    pub fn render_depth(&mut self, _wgpu: &mut WGpu, _view: &TextureView, encoder: &mut CommandEncoder, batches: &[(&Vec<RenderData>, Option<&wgpu::Buffer>)], cam_data: &CameraData, light_cam_bind_group: &BindGroup, clear: bool, gpu_timer: Option<&mut GpuTimer>) -> u32
     {
         let timer_segment = gpu_timer.and_then(|gpu_timer| gpu_timer.begin_segment(GpuTimerPass::Depth));
 
-        let mut clear_color = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
         let mut clear_depth = wgpu::LoadOp::Clear(if self.reverse_z { 0.0 } else { 1.0 });
 
         if !clear
         {
-            clear_color = wgpu::LoadOp::Load;
             clear_depth = wgpu::LoadOp::Load;
         }
 
-        // todo: replace with internal texture?
-        let render_pass_view = view;
-
-        let color_attachments: &[Option<RenderPassColorAttachment>] =
-        &[
-            Some(wgpu::RenderPassColorAttachment
-            {
-                view: render_pass_view,
-                resolve_target: None,
-                ops: wgpu::Operations
-                {
-                    load: clear_color,
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })
-        ];
-
-        // TODO get rid of this
-        /*
-        if !self.depth_pipe.as_ref().unwrap().fragment_attachment
-        {
-            color_attachments = &[];
-        }
-        */
-
+        // depth only (the pipelines have no fragment stage) - nothing reads a color of this pass
         let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor
         {
             label: Some("depth pass"),
-            color_attachments: color_attachments,
+            color_attachments: &[],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment
             {
                 view: &self.depth_pass_buffer_texture.get_view(),
@@ -3221,6 +3297,17 @@ impl Scene
 
             let material_component = mat.as_any().downcast_ref::<MaterialComponent>();
 
+            // culled per instance: the color and shadow passes (and the depth pass without the gpu culling) draw the instances in their view
+            // (the gpu culled depth passes keep the full set: their instance counts come from the gpu)
+            let culled = match (phase, data.instances_culled)
+            {
+                (DrawPhase::Color { .. }, Some(culled)) | (DrawPhase::Shadow { .. }, Some(culled)) => Some(culled),
+                (DrawPhase::Depth { .. }, Some(culled)) if indirect_args.is_none() => Some(culled),
+                _ => None,
+            };
+            if culled.is_some_and(|(_, count)| count == 0) { continue; }
+            let culled_instances = culled.and_then(|(camera_id, count)| self.instance_culling.get(&(node.id, camera_id)).map(|culled| (&culled.buffer, count)));
+
             // shadow pass: only shadow casting materials + per-view culling
             let mut shadow_cutout = false;
             if let DrawPhase::Shadow { shadow_view } = phase
@@ -3406,9 +3493,29 @@ impl Scene
                         pass.set_vertex_buffer(0, vertex_buffer.get_vertex_buffer().slice(..));
 
                         // instancing
-                        pass.set_vertex_buffer(1, instance_buffer.get_buffer().slice(..));
+                        match culled_instances
+                        {
+                            Some((buffer, _)) => pass.set_vertex_buffer(1, buffer.slice(..)),
+                            None => pass.set_vertex_buffer(1, instance_buffer.get_buffer().slice(..)),
+                        }
 
                         pass.set_index_buffer(vertex_buffer.get_index_buffer().slice(..), wgpu::IndexFormat::Uint32);
+
+                        // the visible instances of this camera: a direct draw (the gpu culling counts all instances of the node)
+                        if let Some((_, count)) = culled_instances
+                        {
+                            pass.draw_indexed(0..vertex_buffer.get_index_count(), 0, 0..count);
+                            draw_calls += 1;
+
+                            if outline
+                            {
+                                pass.set_pipeline(self.render_pipelines[RenderPipelineType::Outline as usize].get());
+                                pass.draw_indexed(0..vertex_buffer.get_index_count(), 0, 0..count);
+                                draw_calls += 1;
+                            }
+
+                            continue;
+                        }
 
                         match indirect_args
                         {

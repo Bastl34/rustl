@@ -168,16 +168,9 @@ impl LightBuffer
         });
     }
 
+    // only the enabled lights go to the gpu (every light costs each pixel a loop pass, a switched off one too) - the shadow layers stay as assigned over all lights
     pub fn to_buffer(&mut self, wgpu: &mut WGpu, lights: &Vec<RefCell<ChangeTracker<LightItem>>>, shadows_enabled: bool)
     {
-        let amount = lights.len().min(self.max_lights) as u32;
-
-        wgpu.queue_mut().write_buffer
-        (
-            &self.lights_amount,
-            0,
-            bytemuck::bytes_of(&amount),
-        );
 
         // shadow atlas layer assignment (must match rendering::shadow::compute_shadow_views)
         // shadows disabled -> shadow_index = -1 for all lights (shader skips the shadow sampling)
@@ -190,6 +183,7 @@ impl LightBuffer
             vec![(-1, 0); lights.len()]
         };
 
+        let mut amount = 0;
         for (i, light) in lights.iter().enumerate()
         {
             if i + 1 > self.max_lights
@@ -201,16 +195,39 @@ impl LightBuffer
             let light = light.borrow();
             let light = light.get_ref();
 
+            if !light.enabled
+            {
+                continue;
+            }
+
             let (shadow_index, shadow_views) = shadow_assignments[i];
             let data = LightUniform::new(light, shadow_index, shadow_views);
 
             wgpu.queue_mut().write_buffer
             (
                 &self.lights_buffer,
-                (i * mem::size_of::<LightUniform>()) as wgpu::BufferAddress,
+                (amount * mem::size_of::<LightUniform>()) as wgpu::BufferAddress,
                 bytemuck::bytes_of(&data),
             );
+
+            amount += 1;
         }
+
+        // all switched off: one switched off light stays (no lights at all is the unlit look in the shaders)
+        if amount == 0 && !lights.is_empty()
+        {
+            let light = lights[0].borrow();
+            let data = LightUniform::new(light.get_ref(), -1, 0);
+            wgpu.queue_mut().write_buffer(&self.lights_buffer, 0, bytemuck::bytes_of(&data));
+            amount = 1;
+        }
+
+        wgpu.queue_mut().write_buffer
+        (
+            &self.lights_amount,
+            0,
+            bytemuck::bytes_of(&(amount as u32)),
+        );
     }
 
     pub fn get_amount_buffer(&self) -> &wgpu::Buffer

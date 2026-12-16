@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::mem;
 use std::sync::{Arc, RwLock};
 
-use nalgebra::{Matrix4, Point3};
+use nalgebra::{Matrix4, Point3, Vector3};
 use wgpu::util::DeviceExt;
 
 use crate::{console_warning, render_item_impl_default};
@@ -100,8 +100,10 @@ pub struct InstanceBuffer
     buffer: wgpu::Buffer,
 
     pub transformations: Vec::<Matrix4::<f32>>,
+    pub data: Vec<Instance>, // what the buffer holds - the per instance culling copies the visible ones into a buffer per camera
 
     pub bounding_sphere: Option<(Point3::<f32>, f32)>, // all instances - frustum culling and depth sorting
+    pub instance_spheres: Vec<(Point3::<f32>, f32)>, // per instance (world) - only with INSTANCE_CULLING_MIN instances and more, empty: drawn as a whole
     pub bounding_box: Option<(Point3<f32>, Point3<f32>)>, // all instances - occlusion culling
     pub bounding_box_dirty: bool, // instances or meshes changed since the box was built
     sphere_bounds: Option<LocalBounds>, // what the sphere was built from
@@ -120,6 +122,20 @@ impl RenderItem for InstanceBuffer
     }
 }
 
+// nodes with this many instances or more are culled per instance against the camera frustum (render: the visible ones go into a buffer per camera)
+pub const INSTANCE_CULLING_MIN: usize = 16;
+
+// the sphere of one instance (from the local mesh box) - a bit bigger: material shader vertex hooks move the vertices (wind, bending grass)
+fn instance_sphere(mesh_box: &parry3d::bounding_volume::Aabb, transform: &Matrix4<f32>) -> (Point3<f32>, f32)
+{
+    let scale = crate::helper::math::extract_scale_from_transform(transform);
+    let (mins, maxs) = (Vector3::new(mesh_box.mins.x, mesh_box.mins.y, mesh_box.mins.z), Vector3::new(mesh_box.maxs.x, mesh_box.maxs.y, mesh_box.maxs.z));
+    let radius = ((maxs - mins) / 2.0).component_mul(&scale).norm();
+    let center = transform.transform_point(&Point3::from((mins + maxs) / 2.0));
+
+    (center, radius * 1.1 + 0.5)
+}
+
 impl InstanceBuffer
 {
     pub fn new(wgpu: &mut WGpu, name: &str, instances: &Vec<Arc<RwLock<InstanceItem>>>) -> InstanceBuffer
@@ -130,8 +146,10 @@ impl InstanceBuffer
             count: instances.len() as u32,
             buffer: create_empty_buffer(wgpu),
             transformations: Vec::with_capacity(instances.len()),
+            data: vec![],
 
             bounding_sphere: None,
+            instance_spheres: vec![],
             bounding_box: None,
             bounding_box_dirty: true,
             sphere_bounds: None,
@@ -183,6 +201,7 @@ impl InstanceBuffer
         );
 
         self.count = instances.len() as u32;
+        self.data = buffer_data;
     }
 
     // Update all instance data in-place via queue.write_buffer (no GPU buffer reallocation).
@@ -220,6 +239,8 @@ impl InstanceBuffer
             0,
             bytemuck::cast_slice(&buffer_data),
         );
+
+        self.data = buffer_data;
     }
 
     pub fn update_buffer(&mut self, wgpu: &mut WGpu, instance: &InstanceItem, index: usize)
@@ -249,6 +270,7 @@ impl InstanceBuffer
         };
 
         self.transformations[index] = transform;
+        if let Some(kept) = self.data.get_mut(index) { *kept = data; }
 
         wgpu.queue_mut().write_buffer
         (
@@ -299,6 +321,8 @@ impl InstanceBuffer
             (range.start * mem::size_of::<Instance>()) as wgpu::BufferAddress,
             bytemuck::cast_slice(&buffer_data),
         );
+
+        if range.end <= self.data.len() { self.data[range].copy_from_slice(&buffer_data); }
     }
 
     // Built in full when all instances or the meshes changed, single changes only grow it - until they add up to the instance count.
@@ -322,6 +346,26 @@ impl InstanceBuffer
             self.bounding_sphere = Node::grow_instance_bounding_sphere(&bounds, self.bounding_sphere, changed.iter().filter_map(|&index| self.transformations.get(index)));
             self.sphere_merges += changed.len();
             self.bounding_box_dirty = true;
+        }
+
+        // per instance spheres: not for skinned meshes (the skin moves without an instance change) and only for many instances
+        match bounds.mesh_box.as_ref().filter(|_| bounds.skin_sphere.is_none() && self.transformations.len() >= INSTANCE_CULLING_MIN)
+        {
+            Some(mesh_box) =>
+            {
+                if rebuild || self.instance_spheres.len() != self.transformations.len()
+                {
+                    self.instance_spheres = self.transformations.iter().map(|transform| instance_sphere(mesh_box, transform)).collect();
+                }
+                else
+                {
+                    for &index in changed
+                    {
+                        if let Some(transform) = self.transformations.get(index) { self.instance_spheres[index] = instance_sphere(mesh_box, transform); }
+                    }
+                }
+            },
+            None => self.instance_spheres.clear(),
         }
     }
 

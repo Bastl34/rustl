@@ -2,7 +2,7 @@ use std::{borrow::Cow, collections::hash_map::DefaultHasher, hash::{Hash, Hasher
 
 use wgpu::BindGroupLayout;
 
-use crate::{state::scene::components::{component::Component, material::{Material, TextureMappingMode, TextureType}}};
+use crate::{state::scene::components::{component::Component, material::{Material, TextureMappingMode, TextureType, ALL_TEXTURE_TYPES}}};
 
 use super::{pipeline::Pipeline, wgpu::WGpu};
 
@@ -163,14 +163,43 @@ pub fn constants(material: &Material) -> Vec<(String, f64)>
             ("USE_FOG", !data.no_fog),
             ("USE_NORMAL_MAP", material.is_texture_enabled(TextureType::Normal)),
             ("USE_PROJECTED_MAPPING", data.mapping_mode != TextureMappingMode::Uv),
+            ("USE_UV23", uses_uv23(material)),
+            ("USE_ENV_REFLECTION", data.reflectivity > 0.001),
+            ("USE_IBL", data.ibl_diffuse_intensity > 0.001),
         ];
 
         constants.extend(builtin.iter().filter(|(_, on)| !on).map(|(name, _)| (name.to_string(), 0.0)));
+
+        let mask = texture_mask(material);
+        if mask != u32::MAX
+        {
+            constants.push(("TEXTURE_MASK".to_string(), mask as f64));
+        }
     }
 
     constants.extend(feature_constants(material));
 
     constants
+}
+
+// the textures_used bits (rendering/material.rs) the material can have: the shader leaves out the code of the other texture slots
+// (the environment and the depth sampler come from the scene, they stay)
+fn texture_mask(material: &Material) -> u32
+{
+    let slots =
+    [
+        (1, TextureType::AmbientEmissive), (2, TextureType::Base), (3, TextureType::Specular), (4, TextureType::Normal), (5, TextureType::Alpha),
+        (6, TextureType::Roughness), (7, TextureType::AmbientOcclusion), (8, TextureType::Reflectivity), (9, TextureType::Shininess),
+        (11, TextureType::Custom0), (12, TextureType::Custom1), (13, TextureType::Custom2), (14, TextureType::Custom3),
+    ];
+
+    slots.iter().filter(|(_, tex_type)| !material.is_texture_enabled(*tex_type)).fold(u32::MAX, |mask, (bit, _)| mask & !(1u32 << bit))
+}
+
+// a texture of the material reads uv set 2 or 3 (otherwise the vertex shader does not pass them on)
+fn uses_uv23(material: &Material) -> bool
+{
+    ALL_TEXTURE_TYPES.iter().any(|tex_type| material.get_texture_by_type(*tex_type).is_some_and(|texture| texture.transform.uv_index >= 2))
 }
 
 // the switches of the material shader only (the shadow pass has no builtin switches)
@@ -317,10 +346,10 @@ pub fn build_pipelines(wgpu: &mut WGpu, base: &String, shadow_base: &String, mat
         return Ok(pipelines);
     }
 
-    // depth pre-pass: same module (vertex hook) with a plain fragment
+    // depth pre-pass: same module (vertex hook), depth only (no fragment stage)
     pipelines.depth = DEPTH_VARIANTS.iter().map(|(depth_compare, depth_write)|
     {
-        Pipeline::new_color(wgpu, &name, &module, "fs_depth", constants.clone(), bind_group_layouts, *depth_compare, *depth_write, false, reverse_z, 1, wgpu::PolygonMode::Fill)
+        Pipeline::new_depth_only(wgpu, &name, &module, constants.clone(), bind_group_layouts, *depth_compare, *depth_write, reverse_z)
     }).collect();
 
     // shadow: the material shader has to compile in shadow.wgsl as well (fewer things available there)

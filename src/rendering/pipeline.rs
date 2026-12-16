@@ -49,6 +49,27 @@ impl Pipeline
         pipe
     }
 
+    // depth pre-pass pipeline from an already compiled module: the vertex stage only
+    pub fn new_depth_only(wgpu: &mut WGpu, name: &str, shader: &ShaderModule, constants: Vec<(String, f64)>, bind_group_layouts: &[&BindGroupLayout], depth_compare: bool, depth_write: bool, reverse_z: bool) -> Pipeline
+    {
+        let mut pipe = Self
+        {
+            name: name.to_string(),
+            fragment_attachment: false,
+            additive: false,
+
+            shader: shader.clone(),
+            pipeline: None,
+            constants,
+            fs_entry: "fs_depth",
+            outline: false,
+        };
+
+        pipe.create_std(wgpu, bind_group_layouts, true, depth_compare, depth_write, reverse_z, false, 1, wgpu::PolygonMode::Fill);
+
+        pipe
+    }
+
     // shadow pipeline of a material shader (vertex hook + alpha test in fs_material)
     pub fn new_shadow_material(wgpu: &mut WGpu, name: &str, shader: &ShaderModule, constants: Vec<(String, f64)>, bind_group_layouts: &[&BindGroupLayout]) -> Pipeline
     {
