@@ -1170,6 +1170,7 @@ struct CustomSurfaceInput
     color: vec4<f32>, // instance * vertex color
     view_dir: vec3<f32>, // to the camera (zero in the shadow pass)
     object_position: vec3<f32>, // world position of the object origin
+    pixel: vec2<f32>, // framebuffer pixel center (shadow pass: the shadow map texel) - for screen space dither patterns
 };
 
 struct CustomSurface
@@ -1192,7 +1193,7 @@ fn custom_fragment(in: CustomSurfaceInput, color: vec3<f32>) -> vec3<f32> { retu
 
 fn surface_input(in: VertexOutput) -> CustomSurfaceInput
 {
-    return CustomSurfaceInput(in.position, in.object_position, normalize(in.normal), in.tex_coords_0_1.xy, in.color, normalize(in.view_dir), in.object_origin);
+    return CustomSurfaceInput(in.position, in.object_position, normalize(in.normal), in.tex_coords_0_1.xy, in.color, normalize(in.view_dir), in.object_origin, in.clip_position.xy);
 }
 
 // the outline hull: its color with the fog and tone mapping of the surfaces

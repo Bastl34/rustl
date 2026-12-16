@@ -141,6 +141,8 @@ fn shadow_factor(light_index: i32, world_pos: vec3<f32>) -> f32
     let first_view = u32(shadow_index);
     let bias = lights[light_index].shadow_bias;
 
+    // one return at the end: FXC (DX12) rejects a switch whose cases all return ("not all control paths return a value")
+    var result = 1.0;
     switch lights[light_index].light_type
     {
         case 1u // directional
@@ -152,25 +154,23 @@ fn shadow_factor(light_index: i32, world_pos: vec3<f32>) -> f32
                 let view_distance = length(camera.view_pos.xyz - world_pos);
                 fade = clamp((view_distance - fade_start) / max(scene.shadow_max_distance - fade_start, 0.0001), 0.0, 1.0);
             }
-            if (fade >= 1.0)
+            if (fade < 1.0)
             {
-                return 1.0;
-            }
-
-            for (var cascade = 0u; cascade < lights[light_index].shadow_views; cascade = cascade + 1u)
-            {
-                let clip = shadow_views[first_view + cascade].view_proj * vec4<f32>(world_pos, 1.0);
-                if (clip.w <= 0.0)
+                for (var cascade = 0u; cascade < lights[light_index].shadow_views; cascade = cascade + 1u)
                 {
-                    continue;
-                }
-                let ndc = clip.xyz / clip.w;
-                if (abs(ndc.x) < 0.99 && abs(ndc.y) < 0.99 && ndc.z > 0.0 && ndc.z < 1.0)
-                {
-                    return mix(shadow_sample_view(first_view + cascade, world_pos, bias), 1.0, fade);
+                    let clip = shadow_views[first_view + cascade].view_proj * vec4<f32>(world_pos, 1.0);
+                    if (clip.w <= 0.0)
+                    {
+                        continue;
+                    }
+                    let ndc = clip.xyz / clip.w;
+                    if (abs(ndc.x) < 0.99 && abs(ndc.y) < 0.99 && ndc.z > 0.0 && ndc.z < 1.0)
+                    {
+                        result = mix(shadow_sample_view(first_view + cascade, world_pos, bias), 1.0, fade);
+                        break;
+                    }
                 }
             }
-            return 1.0;
         }
         case 2u // point
         {
@@ -180,17 +180,17 @@ fn shadow_factor(light_index: i32, world_pos: vec3<f32>) -> f32
             if (a.x >= a.y && a.x >= a.z) { face = select(1u, 0u, to_particle.x > 0.0); }
             else if (a.y >= a.z) { face = select(3u, 2u, to_particle.y > 0.0); }
             else { face = select(5u, 4u, to_particle.z > 0.0); }
-            return shadow_sample_view(first_view + face, world_pos, bias);
+            result = shadow_sample_view(first_view + face, world_pos, bias);
         }
         case 3u // spot
         {
-            return shadow_sample_view(first_view, world_pos, bias);
+            result = shadow_sample_view(first_view, world_pos, bias);
         }
         default
         {
-            return 1.0;
         }
     }
+    return result;
 }
 
 // the light that reaches a particle (its center): like a lit surface, but without a normal - the hemispheric light mixed,

@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use image::{DynamicImage, ImageBuffer, Rgba};
 use wgpu::{Device, Queue, Surface, SurfaceConfiguration, CommandEncoder, TextureView, SurfaceTexture, Buffer, Texture};
 
-use crate::{console_error, console_log, helper::{image::brga_to_rgba, platform::is_windows}, state::state::{PresentModeSetting, State}};
+use crate::{console_error, console_log, helper::{image::brga_to_rgba, platform::{is_windows, is_wine}}, state::state::{PresentModeSetting, State}};
 
 use super::helper::buffer::{BufferDimensions, remove_padding};
 
@@ -59,7 +59,16 @@ impl WGpu
 
         if is_windows()
         {
-            instance_desc.backends = wgpu::Backends::VULKAN | wgpu::Backends::DX12;
+            // under Wine / Proton (Steam Deck) Vulkan only: its d3dcompiler (vkd3d-shader) fails on wgpu's HLSL; RUSTL_WGPU_BACKEND=vulkan|dx12 forces one
+            let forced = std::env::var("RUSTL_WGPU_BACKEND").unwrap_or_default().to_lowercase();
+            instance_desc.backends = match forced.as_str()
+            {
+                "vulkan" => wgpu::Backends::VULKAN,
+                "dx12" => wgpu::Backends::DX12,
+                _ if is_wine() => wgpu::Backends::VULKAN,
+                _ => wgpu::Backends::VULKAN | wgpu::Backends::DX12,
+            };
+            console_log!("wgpu backends: {:?} (wine: {}, RUSTL_WGPU_BACKEND: '{}')", instance_desc.backends, is_wine(), forced);
             // FXC: ships with Windows, no extra DLLs needed. Switch to StaticDxc once MSVC >= 14.40
             // TODO: check if this is still needed with newer MSVC versions
             instance_desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
