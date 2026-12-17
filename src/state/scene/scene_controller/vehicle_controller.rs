@@ -715,6 +715,9 @@ pub struct VehicleHitchSettings
     pub break_force: f32, // kN at the ball that tear the trailer off, 0 = never
 
     pub trailer_brakes: bool, // the trailer brakes along with the vehicle
+
+    // the trailer's pull and weight act at the rear axle on the ground, not at the ball: they do not lift the front (a bike's front wheel stays down)
+    pub pull_at_axle: bool,
 }
 
 impl Default for VehicleHitchSettings
@@ -732,6 +735,7 @@ impl Default for VehicleHitchSettings
             break_roll: 0.0,
             break_force: 0.0,
             trailer_brakes: true,
+            pull_at_axle: false,
         }
     }
 }
@@ -3680,6 +3684,21 @@ impl VehicleController
             torque_world += lean_axis * (inertia_along(&lean_axis) * (self.balance.stiffness * (self.lean_goal - lean) + self.balance.damping * (goal_rate - roll_rate)) - tipping);
         }
 
+        // the trailer pulls at the rear axle on the ground: the pitch the ball's force gives on top of that is taken away (at most what the own weight holds)
+        if self.hitch.pull_at_axle && !self.wheels.is_empty()
+        {
+            if let Some((_, hitch)) = physics.hitch_from(node_id).filter(|(_, hitch)| hitch.state == HitchState::Coupled)
+            {
+                let rear_axle = self.wheels.iter().map(|wheel| wheel.center.dot(&frame.forward)).fold(f32::MAX, f32::min);
+                let ground = self.wheels.iter().map(|wheel| wheel.center.dot(&frame.up) - wheel.radius).sum::<f32>() / wheel_amount;
+                let ball = Vector3::new(hitch.desc.point.x, hitch.desc.point.y, hitch.desc.point.z);
+                let to_axle = rotation * -(frame.forward * (ball.dot(&frame.forward) - rear_axle) + frame.up * (ball.dot(&frame.up) - ground));
+                let on_vehicle = -Vector3::new(hitch.pull.x, hitch.pull.y, hitch.pull.z);
+                let most = mass * gravity * self.wheelbase(&frame);
+                torque_world += right_world * to_axle.cross(&on_vehicle).dot(&right_world).clamp(-most, most);
+            }
+        }
+
         // tracks: the yaw assist makes turning on the spot work despite the track grip
         if tracked
         {
@@ -4449,6 +4468,7 @@ impl VehicleController
             hitch_dirty |= slider(ui, "Tear Off Roll", "degrees of roll against the vehicle that tear the trailer off - 0 = never, keep it below the roll limit", &mut self.hitch.break_roll, 0.0..=180.0, 0);
             hitch_dirty |= slider(ui, "Tear Off Force", "kN at the ball that tear the trailer off, e.g. in a crash - 0 = never", &mut self.hitch.break_force, 0.0..=2000.0, 0);
             ui.checkbox(&mut self.hitch.trailer_brakes, "Trailer Brakes").on_hover_text("the trailer brakes along with the vehicle, a train passes it on");
+            ui.checkbox(&mut self.hitch.pull_at_axle, "Pull At The Rear Axle").on_hover_text("the trailer's pull and weight act at the rear axle on the ground, not at the ball - they do not lift the front (bikes, light vehicles with heavy trailers)");
         });
 
         if hitch_dirty

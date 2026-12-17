@@ -755,10 +755,12 @@ pub struct HitchEntry
 
     pub brake: f32, // 0..1, the tow vehicle brakes with it and the trailer follows
     pub force: f32, // N at the ball in the last step
+    pub pull: Vector, // N, world: what the ball does to the trailer, smoothed like force - the tow vehicle gets the opposite
     pub angles: Vector3<f32>, // rad of the trailer against the tow vehicle: yaw, pitch, roll
 
     joint: Option<ImpulseJointHandle>,
     anchor: Option<Vector>, // the ball in trailer chassis space, measured when it was coupled
+    own_pull: Vector, // N, world: what moved the trailer besides its wheels and gravity - the ball minus the pull of its own trailers
     release_in: f32, // s until a torn off pair collides again
 }
 
@@ -4818,7 +4820,7 @@ impl PhysicsWorld
 
         // another tow vehicle, or new limits - coupled again where the two stand right now
         self.remove_hitch(trailer_id);
-        self.hitches.insert(trailer_id, HitchEntry { tow: tow_id, desc, state: HitchState::Waiting, brake: 0.0, force: 0.0, angles: Vector3::zeros(), joint: None, anchor: None, release_in: 0.0 });
+        self.hitches.insert(trailer_id, HitchEntry { tow: tow_id, desc, state: HitchState::Waiting, brake: 0.0, force: 0.0, pull: Vector::ZERO, angles: Vector3::zeros(), joint: None, anchor: None, own_pull: Vector::ZERO, release_in: 0.0 });
     }
 
     pub fn remove_hitch(&mut self, trailer_id: u32)
@@ -5044,6 +5046,8 @@ impl PhysicsWorld
             hitch.anchor = Some(anchor);
             hitch.state = HitchState::Coupled;
             hitch.force = 0.0;
+            hitch.pull = Vector::ZERO;
+            hitch.own_pull = Vector::ZERO;
         }
     }
 
@@ -5058,6 +5062,7 @@ impl PhysicsWorld
 
             if hitch.state == HitchState::Broken
             {
+                hitch.own_pull = Vector::ZERO;
                 hitch.release_in -= dt;
                 if hitch.release_in <= 0.0
                 {
@@ -5076,15 +5081,18 @@ impl PhysicsWorld
             if trailer.is_sleeping()
             {
                 hitch.force = 0.0;
+                hitch.own_pull = Vector::ZERO;
             }
             else
             {
                 let mass = trailer.mass();
                 let velocity = trailer.linvel() * (1.0 + dt * trailer.linear_damping());
                 let others = vehicle.applied_wheel_impulse(dt) + (gravity * mass * trailer.gravity_scale() + trailer.user_force()) * dt;
-                let force = ((velocity - vehicle.pre_velocity) * mass - others).length() / dt;
+                let pull = ((velocity - vehicle.pre_velocity) * mass - others) / dt;
+                let share = dt / (dt + HITCH_FORCE_SMOOTHING);
 
-                hitch.force += (force - hitch.force) * dt / (dt + HITCH_FORCE_SMOOTHING);
+                hitch.force += (pull.length() - hitch.force) * share;
+                hitch.own_pull += (pull - hitch.own_pull) * share;
             }
 
             // the trailer turned against the tow vehicle, measured like the joint limits: around the joint axes
@@ -5106,6 +5114,19 @@ impl PhysicsWorld
                 hitch.release_in = HITCH_RELEASE_TIME;
             }
         }
+
+        // the ball of a trailer that pulls another one also carries that one's pull (its momentum left it out)
+        let own: Vec<(u32, u32, Vector)> = self.hitches.iter().filter(|(_, hitch)| hitch.state == HitchState::Coupled).map(|(trailer, hitch)| (*trailer, hitch.tow, hitch.own_pull)).collect();
+        fn chain(own: &[(u32, u32, Vector)], trailer: u32, depth: u32) -> Vector
+        {
+            let Some((_, _, pull)) = own.iter().find(|(id, ..)| *id == trailer) else { return Vector::ZERO; };
+            if depth > 8 { return *pull; }
+            own.iter().filter(|(_, tow, _)| *tow == trailer).fold(*pull, |sum, (child, ..)| sum + chain(own, *child, depth + 1))
+        }
+        for (trailer_id, hitch) in self.hitches.iter_mut()
+        {
+            hitch.pull = chain(&own, *trailer_id, 0);
+        }
     }
 
     // a new run couples everything again, where it stands
@@ -5121,6 +5142,8 @@ impl PhysicsWorld
             hitch.state = HitchState::Waiting;
             hitch.anchor = None;
             hitch.force = 0.0;
+            hitch.pull = Vector::ZERO;
+            hitch.own_pull = Vector::ZERO;
             hitch.brake = 0.0;
         }
     }
