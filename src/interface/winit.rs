@@ -1,6 +1,41 @@
 use winit::keyboard::{KeyLocation, KeyCode, PhysicalKey};
 
-use crate::input::{keyboard::Key, mouse::MouseButton};
+use crate::input::{keyboard::{Key, set_key_label}, mouse::MouseButton};
+
+const LETTER_CODES: [KeyCode; 26] = [KeyCode::KeyA, KeyCode::KeyB, KeyCode::KeyC, KeyCode::KeyD, KeyCode::KeyE, KeyCode::KeyF, KeyCode::KeyG, KeyCode::KeyH, KeyCode::KeyI, KeyCode::KeyJ, KeyCode::KeyK, KeyCode::KeyL, KeyCode::KeyM,
+    KeyCode::KeyN, KeyCode::KeyO, KeyCode::KeyP, KeyCode::KeyQ, KeyCode::KeyR, KeyCode::KeyS, KeyCode::KeyT, KeyCode::KeyU, KeyCode::KeyV, KeyCode::KeyW, KeyCode::KeyX, KeyCode::KeyY, KeyCode::KeyZ];
+
+// the labels of the letter positions in the current layout: windows asks the system, elsewhere they come from the presses (learn_key_label)
+pub fn read_layout_labels()
+{
+    #[cfg(windows)]
+    {
+        use winit::platform::scancode::PhysicalKeyExtScancode;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VSC_TO_VK_EX, MAPVK_VK_TO_CHAR};
+        for (i, code) in LETTER_CODES.into_iter().enumerate()
+        {
+            let (Some(key), Some(scancode)) = (Key::from_repr(Key::A as usize + i), PhysicalKey::Code(code).to_scancode()) else { continue };
+            let char = unsafe { MapVirtualKeyW(MapVirtualKeyW(scancode, MAPVK_VSC_TO_VK_EX), MAPVK_VK_TO_CHAR) };
+            // high bit: a dead key
+            if char & 0x8000_0000 != 0 { continue; }
+            if let Some(char) = char::from_u32(char & 0xffff).filter(|c| *c != '\0') { set_key_label(key, &char.to_string()); }
+        }
+    }
+}
+
+// a pressed letter position teaches its label (a layout switched while running, systems without read_layout_labels)
+pub fn learn_key_label(event: &winit::event::KeyEvent)
+{
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    {
+        use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+        let PhysicalKey::Code(code) = event.physical_key else { return };
+        let Some(i) = LETTER_CODES.iter().position(|c| *c == code) else { return };
+        if let (Some(key), winit::keyboard::Key::Character(text)) = (Key::from_repr(Key::A as usize + i), event.key_without_modifiers()) { set_key_label(key, &text); }
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    let _ = event;
+}
 
 pub fn winit_map_key(logical_key: &winit::keyboard::Key, location: winit::keyboard::KeyLocation) -> Key
 {

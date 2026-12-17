@@ -122,9 +122,9 @@ egui-winit = { version = "0.37.0", default-features = false, features = [
   "links",
 ]}
 
-# --console for release builds without the editor, they open no console window (src/main.rs)
+# --console for release builds without the editor, they open no console window (src/main.rs); key labels of the layout (src/interface/winit.rs)
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_System_Console"] }
+windows-sys = { version = "0.61.2", features = ["Win32_System_Console", "Win32_UI_Input_KeyboardAndMouse"] }
 
 # macOS: AppKit's AutoFill heuristics are turned off (src/window/window.rs)
 [target.'cfg(target_os = "macos")'.dependencies]

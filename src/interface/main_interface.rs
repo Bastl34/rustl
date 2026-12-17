@@ -213,6 +213,7 @@ impl MainInterface
 
     pub fn init(&mut self, scene_id: u32)
     {
+        super::winit::read_layout_labels();
         {
             let state = &mut *(self.context.state.borrow_mut());
 
@@ -1483,12 +1484,15 @@ impl MainInterface
             {
                 winit::event::WindowEvent::KeyboardInput { device_id: _, event, is_synthetic: _ } =>
                 {
-                    let mut key = winit_map_key(&event.logical_key, event.location);
+                    super::winit::learn_key_label(event);
+                    let physical = winit_map_physical_key(&event.physical_key);
+                    // games read keys by position (keyboard.set_physical), keys without a position (space, arrows, F-keys) by name
+                    let mut key = if global_state.io.input_manager.keyboard.physical() && physical != Key::Unknown { physical } else { winit_map_key(&event.logical_key, event.location) };
 
                     // fall back to the physical (layout-independent) key when the logical key is mangled by the layout - e.g. ctrl+alt is treated as altgr on windows, breaking shortcuts like ctrl+alt+b
                     if key == Key::Unknown
                     {
-                        key = winit_map_physical_key(&event.physical_key);
+                        key = physical;
                     }
 
                     if event.state == ElementState::Pressed
@@ -1603,6 +1607,8 @@ impl MainInterface
                 {
                     global_state.in_focus = *focus;
                     global_state.io.input_manager.reset();
+                    // the layout may have been switched outside
+                    if *focus { super::winit::read_layout_labels(); }
                 },
                 winit::event::WindowEvent::DroppedFile(path) =>
                 {

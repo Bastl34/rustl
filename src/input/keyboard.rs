@@ -1,5 +1,8 @@
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
+use std::sync::RwLock;
+
 use serde::{Deserialize, Serialize};
 use strum::IntoEnumIterator;
 use strum_macros::{EnumIter, Display, FromRepr};
@@ -405,6 +408,34 @@ pub enum Key
     Unknown
 }
 
+impl Key
+{
+    // the letter key of 'a'..'z' / 'A'..'Z'
+    pub fn from_letter(letter: char) -> Option<Key>
+    {
+        if !letter.is_ascii_alphabetic() { return None; }
+        Key::from_repr(Key::A as usize + (letter.to_ascii_uppercase() as usize - 'A' as usize))
+    }
+}
+
+// what the current layout prints on a key position, only where it differs from the key's name
+static LABELS: RwLock<BTreeMap<usize, String>> = RwLock::new(BTreeMap::new());
+
+// the name printed on this key position in the current layout ("W" for Key::Z on a french keyboard) - for hints when keys are read by position
+pub fn key_label(key: Key) -> String
+{
+    LABELS.read().ok().and_then(|labels| labels.get(&(key as usize)).cloned()).unwrap_or_else(|| key.to_string())
+}
+
+// only one ascii sign: cyrillic, greek etc. keyboards carry the latin letters too
+pub fn set_key_label(key: Key, label: &str)
+{
+    if label.chars().count() != 1 || !label.chars().all(|c| c.is_ascii_graphic()) { return; }
+    let label = label.to_ascii_uppercase();
+    let Ok(mut labels) = LABELS.write() else { return };
+    if label == key.to_string() { labels.remove(&(key as usize)); } else { labels.insert(key as usize, label); }
+}
+
 pub fn get_keys_as_string_vec() -> Vec<String>
 {
     let key_vec: Vec<Key> = Key::iter().collect::<Vec<_>>();
@@ -428,6 +459,7 @@ pub struct Keyboard
 {
     keys: Vec<PressState>,
     modifiers: Vec<PressState>,
+    physical: bool,
 }
 
 impl Keyboard
@@ -444,7 +476,23 @@ impl Keyboard
         {
             keys: key_states,
             modifiers: mod_states,
+            physical: false,
         }
+    }
+
+    // read keys by their position (US names), not by their label: W A S D stays in place on AZERTY, QWERTZ, Dvorak - for games
+    pub fn set_physical(&mut self, physical: bool)
+    {
+        if self.physical != physical
+        {
+            self.physical = physical;
+            self.reset();
+        }
+    }
+
+    pub fn physical(&self) -> bool
+    {
+        self.physical
     }
 
     pub fn set_key(&mut self, key: Key, status: bool, engine_frame: u64)
